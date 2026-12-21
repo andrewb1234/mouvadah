@@ -279,7 +279,7 @@ test("Control Room updates attention from SSE and stays contained at 360px", asy
   expect(statusSummary!.x + statusSummary!.width).toBeLessThanOrEqual(360);
 });
 
-test("Control Room performs a trailing refresh for overlapping agent updates", async ({
+test("Control Room performs a trailing refresh for overlapping agent updates and unrelated access changes", async ({
   page,
 }) => {
   await page.addInitScript(`
@@ -288,6 +288,14 @@ test("Control Room performs a trailing refresh for overlapping agent updates", a
       class ObservableEventSource extends NativeEventSource {
         constructor(url, eventSourceInitDict) {
           super(url, eventSourceInitDict);
+          window.emitAccessChange = (id) => this.dispatchEvent(new MessageEvent("message", {
+            data: JSON.stringify({
+              action: "PROJECT_ACCESS_CHANGED",
+              entity: "project",
+              entity_id: id,
+              project_id: id,
+            })
+          }));
           this.addEventListener("ready", () => {
             window.__mouvadahSseReady = true;
           });
@@ -376,15 +384,29 @@ test("Control Room performs a trailing refresh for overlapping agent updates", a
   ).json();
   await responseHeld;
 
-  await api.patch(`tickets/${ticket.id}`, {
-    data: { status: "DONE" },
-  });
-  await expect
-    .poll(() =>
-      page.evaluate("window.__mouvadahTicketEvents || 0"),
-    )
-    .toBe(eventsBeforeMutations + 2);
-  releaseHeldResponse();
+  try {
+    // Each update lands after the first read started. The old snapshot
+    // must not win, nor should each event launch its own summary request.
+    const statuses = ["IN_PROGRESS", "REVIEW", "DONE"];
+    for (const status of statuses) {
+      const response = await api.patch(`tickets/${ticket.id}`, {
+        data: { status },
+      });
+      expect(response.ok()).toBeTruthy();
+    }
+    await expect
+      .poll(() => page.evaluate("window.__mouvadahTicketEvents || 0"))
+      .toBe(eventsBeforeMutations + 1 + statuses.length);
+    // The queued refresh must survive an access event in a different project.
+    // Await the list refresh to ensure the app really processed that event.
+    const listRead = page.waitForResponse("**/api/v1/projects");
+    await page.evaluate(`window.emitAccessChange(${project.id + 1})`);
+    expect((await listRead).ok()).toBeTruthy();
+    expect(summaryRequests - requestsBeforeMutations).toBe(1);
+  } finally {
+    releaseHeldResponse();
+    await api.dispose();
+  }
 
   await expect(page.getByText("Nothing needs attention")).toBeVisible();
   await expect
@@ -395,6 +417,7 @@ test("Control Room performs a trailing refresh for overlapping agent updates", a
       .locator('dl[aria-label="Ticket status summary"] > div')
       .filter({ hasText: "Done" }),
   ).toContainText("1");
+  expect(summaryRequests - requestsBeforeMutations).toBe(2);
 });
 
 test("agent events invalidate warm Control Room data while its view is unmounted", async ({
@@ -494,4 +517,78 @@ test("agent events invalidate warm Control Room data while its view is unmounted
     .getByRole("button", { name: firstProject.name, exact: true })
     .click();
   await expect(page.getByText("Agent update while unmounted")).toBeVisible();
+});
+
+test("project access and legacy ticket events invalidate hidden boards", async ({
+  page,
+}) => {
+  await page.addInitScript(`
+    window.EventSource = class extends EventTarget {
+      constructor() {
+        super();
+        window.notify = (payload) => this.onmessage(new MessageEvent("message", {
+          data: JSON.stringify(payload)
+        }));
+        queueMicrotask(() => this.dispatchEvent(new MessageEvent("ready", {
+          data: JSON.stringify({ action: "SYNC_REQUIRED", entity: "system", entity_id: 0 })
+        })));
+      }
+      close() {}
+    };
+  `);
+  await authenticateBrowser(page);
+  const api = await authenticatedApi();
+  const project = await (
+    await api.post("projects", { data: { name: `Board scope ${Date.now()}` } })
+  ).json();
+  const other = await (
+    await api.post("projects", { data: { name: `Other scope ${Date.now()}` } })
+  ).json();
+  const board = await (
+    await api.post(`projects/${project.id}/subprojects`, {
+      data: { name: `Scoped board ${Date.now()}` },
+    })
+  ).json();
+  const ticket = await (
+    await api.post(`subprojects/${board.id}/tickets`, {
+      data: { title: "Original title" },
+    })
+  ).json();
+  const openBoard = async () => {
+    await page.getByRole("button", { name: project.name, exact: true }).click();
+    await page.locator("aside button", { hasText: board.name }).first().click();
+  };
+  const card = page.getByTestId(`ticket-${ticket.id}`);
+  await page.goto("/app");
+  await openBoard();
+  await expect(card).toContainText("Original title");
+  for (const [title, event] of [
+    [
+      "After access change",
+      {
+        action: "PROJECT_ACCESS_CHANGED",
+        entity: "project",
+        entity_id: project.id,
+        project_id: project.id,
+      },
+    ],
+    [
+      "After legacy ticket event",
+      {
+        action: "TICKET_UPDATED",
+        entity: "ticket",
+        entity_id: ticket.id,
+        parent_id: board.id,
+      },
+    ],
+  ] as const) {
+    await page.getByRole("button", { name: other.name, exact: true }).click();
+    await expect(card).toHaveCount(0);
+    const edited = await api.patch(`tickets/${ticket.id}`, { data: { title } });
+    expect(edited.ok()).toBeTruthy();
+    await page.evaluate(`window.notify(${JSON.stringify(event)})`);
+    await openBoard();
+    await expect(card).toContainText(title);
+  }
+  await api.dispose();
 });

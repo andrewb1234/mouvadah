@@ -1,6 +1,9 @@
+import { useLiveEvent } from "@/hooks/useSSE";
 import { useEffect, useState } from "react";
 import {
   FolderPlus,
+  FolderOpen,
+  Search,
   Plus,
   Folder,
   FileText,
@@ -22,24 +25,18 @@ import {
 import { useWorkspace } from "@/context/WorkspaceContext";
 import { useAuth } from "@/context/AuthContext";
 import { useAsync } from "@/hooks/useAsync";
-import type { Project, SSEPayload, Subproject } from "@/types";
+import type { Project, Subproject } from "@/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
 
 interface SidebarProps {
-  lastEvent: SSEPayload | null;
   onNavigateProfile: () => void;
   onNavigate?: () => void;
 }
 
-export function Sidebar({
-  lastEvent,
-  onNavigateProfile,
-  onNavigate,
-}: SidebarProps) {
+export function Sidebar({ onNavigateProfile, onNavigate }: SidebarProps) {
   const {
     activeProjectId,
     activeSubprojectId,
@@ -48,12 +45,12 @@ export function Sidebar({
   } = useWorkspace();
   const { user, logout } = useAuth();
 
+  const [filter, setFilter] = useState("");
   const projects = useAsync<Project[]>(() => listProjects(), [], {
     cacheKey: "projects",
   });
 
-  useEffect(() => {
-    if (!lastEvent) return;
+  useLiveEvent((lastEvent) => {
     if (
       lastEvent.action === "SYNC_REQUIRED" ||
       lastEvent.action === "PROJECT_ACCESS_CHANGED" ||
@@ -69,8 +66,7 @@ export function Sidebar({
     ) {
       setActiveProjectId(null);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastEvent]);
+  });
 
   async function handleDeleteProject(project: Project) {
     if (
@@ -95,120 +91,166 @@ export function Sidebar({
     }
   }, [activeProjectId, projects.data, setActiveProjectId]);
 
+  const query = filter.trim().toLowerCase();
+  const matches = (project: Project) =>
+    !query || project.name.toLowerCase().includes(query);
+  const hasMatches = projects.data?.some(matches);
+  const hasShared = projects.data?.some(
+    (p) => p.access_source === "project" && matches(p),
+  );
+
   return (
     <aside className="flex h-full w-full min-w-0 flex-col border-r border-border bg-card">
-      <header className="border-b border-border px-4 pb-4 pt-5 max-md:pr-14">
-        <div className="flex min-w-0 items-center">
-          <h1>
-            <MouvadahLockup size="sm" />
-          </h1>
-        </div>
-        <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
-          Projects, execution, and durable context in one accountable workspace.
-        </p>
+      <header className="flex min-h-16 shrink-0 items-center border-b px-4 max-md:pr-14">
+        <h1>
+          <MouvadahLockup size="sm" />
+        </h1>
       </header>
 
-      <ScrollArea className="flex-1">
-        <div className="space-y-4 px-3 py-5">
-          <section>
-            <div className="mb-3 flex items-center justify-between px-1">
-              <span className="technical-label">Your projects</span>
-              <NewProjectButton onCreated={projects.refetch} />
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4">
+        <section>
+          <div className="flex flex-wrap items-center justify-between px-1 pb-2 pt-3">
+            <h2 className="text-sm font-semibold">Your projects</h2>
+            <NewProjectButton
+              onCreated={() => {
+                setFilter("");
+                projects.refetch();
+              }}
+            />
+          </div>
+          {((projects.data?.length ?? 0) >= 8 || filter) && (
+            <div className="sticky top-0 z-10 bg-card py-2">
+              <Search
+                className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                aria-hidden
+              />
+              <Input
+                type="search"
+                className="h-10 bg-background pl-8 md:h-8 md:text-sm"
+                aria-label="Filter projects"
+                placeholder="Filter projects"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+              />
             </div>
-            {projects.loading && (
-              <div className="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                Loading…
-              </div>
-            )}
-            {projects.error && (
-              <p className="px-2 py-2 text-xs text-destructive">
-                {projects.error.message}
+          )}
+          {projects.loading && !projects.data && (
+            <div className="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
+              <Loader2 className="h-3 w-3 animate-spin" />
+              Loading…
+            </div>
+          )}
+          {projects.error && (
+            <p className="px-2 py-2 text-xs text-destructive" role="alert">
+              {projects.error.message}{" "}
+              <button
+                type="button"
+                className="underline"
+                onClick={projects.refetch}
+              >
+                Retry
+              </button>
+            </p>
+          )}
+          {projects.data?.length === 0 && !projects.loading && (
+            <p className="px-2 py-2 text-xs text-muted-foreground">
+              No projects yet. Create one to begin.
+            </p>
+          )}
+          {query &&
+            projects.data &&
+            projects.data.length > 0 &&
+            !hasMatches && (
+              <p
+                className="px-2 py-2 text-sm text-muted-foreground"
+                role="status"
+              >
+                No matching projects.
               </p>
             )}
-            {projects.data?.length === 0 && !projects.loading && (
-              <p className="px-2 py-2 text-xs text-muted-foreground">
-                No projects yet. Create one to begin.
-              </p>
-            )}
-            {(["workspace", "project"] as const).map((source) => (
-              <div key={source}>
-                {source === "project" && (
-                  <h2 className="technical-label mb-3 mt-6 px-1">
-                    Shared with me
-                  </h2>
-                )}
-                <ul className="space-y-1">
-                  {projects.data
-                    ?.filter((project) => project.access_source === source)
-                    .map((project) => (
-                      <li key={project.id}>
-                        <div
-                          className={cn(
-                            "group flex items-center gap-1 border-l-2 pr-1 transition-colors",
-                            activeProjectId === project.id
-                              ? "border-brand-brass bg-accent text-accent-foreground"
-                              : "border-transparent hover:bg-accent/50",
-                          )}
-                        >
-                          <button
-                            className="flex min-h-11 min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left text-sm md:min-h-0"
-                            onClick={() => {
-                              setActiveProjectId(project.id, project.name);
-                              onNavigate?.();
-                            }}
-                            title={project.name}
-                          >
-                            <Folder className="h-3.5 w-3.5 shrink-0" />
-                            <span className="truncate">{project.name}</span>
-                          </button>
-                          {project.can_delete_project && (
-                            <button
-                              type="button"
-                              className="h-11 w-11 shrink-0 rounded text-muted-foreground opacity-60 transition-opacity hover:bg-destructive/20 hover:text-destructive md:h-7 md:w-7 md:opacity-0 md:group-hover:opacity-100"
-                              aria-label={`Delete ${project.name}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleDeleteProject(project);
-                              }}
-                            >
-                              <Trash2 className="mx-auto h-3 w-3" />
-                            </button>
-                          )}
-                        </div>
-                        {activeProjectId === project.id && (
-                          <SubprojectList
-                            canEdit={project.can_edit}
-                            projectId={project.id}
-                            lastEvent={lastEvent}
-                            activeSubprojectId={activeSubprojectId}
-                            onSelect={setActiveSubprojectId}
-                            onNavigate={onNavigate}
-                          />
+          {(["workspace", "project"] as const).map((source) => (
+            <div key={source}>
+              {source === "project" && hasShared && (
+                <h2 className="mb-2 mt-5 px-1 text-sm font-semibold">
+                  Shared with me
+                </h2>
+              )}
+              <ul className="space-y-1">
+                {projects.data
+                  ?.filter((project) => project.access_source === source)
+                  .map((project) => (
+                    <li key={project.id} hidden={!matches(project)}>
+                      <div
+                        className={cn(
+                          "group flex items-center gap-1 rounded-md pr-1 transition-colors",
+                          activeProjectId === project.id
+                            ? "bg-accent font-semibold text-accent-foreground"
+                            : "hover:bg-accent/50",
                         )}
-                      </li>
-                    ))}
-                </ul>
-                {source === "project" &&
-                  !projects.data?.some(
-                    (p) => p.access_source === "project",
-                  ) && (
-                    <p className="px-1 text-xs text-muted-foreground">
-                      Projects shared with you appear here.
-                    </p>
-                  )}
-              </div>
-            ))}
-          </section>
-        </div>
-      </ScrollArea>
+                      >
+                        <button
+                          aria-current={
+                            activeProjectId === project.id ? "true" : undefined
+                          }
+                          className="flex min-h-11 min-w-0 flex-1 scroll-mt-16 items-center gap-2 px-2 py-2 text-left text-sm md:min-h-0"
+                          onClick={() => {
+                            setActiveProjectId(project.id, project.name);
+                            onNavigate?.();
+                          }}
+                          title={project.name}
+                        >
+                          {activeProjectId === project.id ? (
+                            <FolderOpen
+                              className="h-4 w-4 shrink-0 text-status-review-foreground"
+                              aria-hidden
+                            />
+                          ) : (
+                            <Folder
+                              className="h-4 w-4 shrink-0 text-muted-foreground"
+                              aria-hidden
+                            />
+                          )}
+                          <span className="line-clamp-2 [overflow-wrap:anywhere]">
+                            {project.name}
+                          </span>
+                        </button>
+                        {project.can_delete_project && (
+                          <button
+                            type="button"
+                            className="h-11 w-11 shrink-0 rounded text-muted-foreground opacity-60 transition-opacity hover:bg-destructive/20 hover:text-destructive md:h-7 md:w-7 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+                            aria-label={`Delete ${project.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteProject(project);
+                            }}
+                          >
+                            <Trash2 className="mx-auto h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                      {activeProjectId === project.id && (
+                        <SubprojectList
+                          canEdit={project.can_edit}
+                          projectId={project.id}
+                          activeSubprojectId={activeSubprojectId}
+                          onSelect={setActiveSubprojectId}
+                          onNavigate={onNavigate}
+                        />
+                      )}
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          ))}
+        </section>
+      </div>
 
-      <footer className="border-t border-border bg-surface-subtle px-3 py-3">
+      <footer className="shrink-0 border-t px-3 py-3">
         <a
           href="https://github.com/andrewb1234/mouvadah"
           target="_blank"
           rel="noreferrer"
-          className="focus-ring mb-2 inline-flex min-h-9 items-center gap-2 rounded-sm px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          className="focus-ring mb-2 inline-flex min-h-9 items-center gap-2 rounded-sm px-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
         >
           <Github className="h-3.5 w-3.5" aria-hidden="true" />
           Source code
@@ -227,7 +269,7 @@ export function Sidebar({
           )}
           <div className="min-w-0 flex-1">
             <p className="truncate text-xs font-medium">{user?.name}</p>
-            <p className="truncate text-[10px] text-muted-foreground">
+            <p className="truncate text-xs text-muted-foreground">
               {user?.email}
             </p>
           </div>
@@ -259,14 +301,14 @@ export function Sidebar({
 function SubprojectList({
   canEdit,
   projectId,
-  lastEvent,
+
   activeSubprojectId,
   onSelect,
   onNavigate,
 }: {
   canEdit: boolean;
   projectId: number;
-  lastEvent: SSEPayload | null;
+
   activeSubprojectId: number | null;
   onSelect: (id: number | null, name?: string | null) => void;
   onNavigate?: () => void;
@@ -277,13 +319,13 @@ function SubprojectList({
     { cacheKey: `projects:${projectId}:subprojects` },
   );
 
-  useEffect(() => {
-    if (!lastEvent) return;
+  useLiveEvent((lastEvent) => {
     if (
       lastEvent.action === "SYNC_REQUIRED" ||
-      lastEvent.action === "SUBPROJECT_CREATED" ||
-      lastEvent.action === "SUBPROJECT_UPDATED" ||
-      lastEvent.action === "SUBPROJECT_DELETED"
+      (lastEvent.parent_id === projectId &&
+        (lastEvent.action === "SUBPROJECT_CREATED" ||
+          lastEvent.action === "SUBPROJECT_UPDATED" ||
+          lastEvent.action === "SUBPROJECT_DELETED"))
     ) {
       subprojects.refetch();
     }
@@ -293,8 +335,7 @@ function SubprojectList({
     ) {
       onSelect(null);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastEvent]);
+  });
 
   useEffect(() => {
     if (
@@ -323,9 +364,9 @@ function SubprojectList({
   }
 
   return (
-    <div className="ml-4 mt-1 border-l border-border pl-3">
-      <div className="mb-1 flex items-center justify-between">
-        <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
+    <div className="mb-3 ml-4 mt-1 border-l border-border pl-2">
+      <div className="mb-1 flex flex-wrap items-center justify-between pl-1">
+        <span className="text-xs font-medium text-muted-foreground">
           Subprojects
         </span>
         {canEdit && (
@@ -335,35 +376,60 @@ function SubprojectList({
           />
         )}
       </div>
+      {subprojects.error && (
+        <p className="px-1 py-2 text-xs text-destructive" role="alert">
+          {subprojects.error.message}{" "}
+          <button
+            type="button"
+            className="underline"
+            onClick={subprojects.refetch}
+          >
+            Retry
+          </button>
+        </p>
+      )}
+      {subprojects.loading && !subprojects.data && (
+        <p className="px-1 py-2 text-xs text-muted-foreground" role="status">
+          Loading…
+        </p>
+      )}
       <ul className="space-y-0.5">
         {subprojects.data?.map((sub) => (
           <li key={sub.id}>
             <div
               className={cn(
-                "group flex items-center gap-1 pr-1 transition-colors",
+                "group flex items-center rounded-md pr-1 transition-colors",
                 activeSubprojectId === sub.id
                   ? "bg-primary/10 text-foreground"
-                  : "text-muted-foreground hover:bg-accent/40",
+                  : "text-foreground/90 hover:bg-accent/40",
               )}
             >
               <button
-                className="flex min-h-11 min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-xs md:min-h-0"
+                className="flex min-h-11 min-w-0 flex-1 scroll-mt-16 items-center gap-2 px-1 py-1 text-left text-sm md:min-h-8"
                 onClick={() => {
                   onSelect(sub.id, sub.name);
                   onNavigate?.();
                 }}
                 title={sub.name}
+                aria-label={`${sub.name} ${sub.status.slice(0, 4)}`}
+                aria-current={
+                  activeSubprojectId === sub.id ? "page" : undefined
+                }
               >
-                <FileText className="h-3 w-3 shrink-0" />
-                <span className="truncate">{sub.name}</span>
-                <span className="ml-auto rounded bg-muted px-1 text-[9px] uppercase text-muted-foreground">
-                  {sub.status.slice(0, 4)}
+                <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                <span className="min-w-0">
+                  <span className="line-clamp-2 [overflow-wrap:anywhere]">
+                    {sub.name}
+                  </span>
+                  <span className="block text-xs capitalize text-muted-foreground">
+                    {sub.status.toLowerCase()}
+                  </span>
                 </span>
               </button>
               {canEdit && (
                 <button
                   type="button"
-                  className="h-11 w-11 shrink-0 rounded text-muted-foreground opacity-60 transition-opacity hover:bg-destructive/20 hover:text-destructive md:h-6 md:w-6 md:opacity-0 md:group-hover:opacity-100"
+                  className="h-11 w-11 shrink-0 rounded text-muted-foreground opacity-60 transition-opacity hover:bg-destructive/20 hover:text-destructive md:h-6 md:w-6 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
                   aria-label={`Delete ${sub.name}`}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -421,7 +487,7 @@ function NewProjectButton({ onCreated }: { onCreated: () => void }) {
       <Button
         variant="ghost"
         size="icon"
-        className="h-6 w-6"
+        className="h-11 w-11 md:h-8 md:w-8"
         onClick={() => setExpanded(true)}
         aria-label="New project"
       >
@@ -431,10 +497,7 @@ function NewProjectButton({ onCreated }: { onCreated: () => void }) {
   }
 
   return (
-    <form
-      onSubmit={submit}
-      className="absolute inset-x-3 top-12 z-20 space-y-2 rounded-md border border-border bg-popover p-3 text-xs shadow-lg"
-    >
+    <form onSubmit={submit} className="mt-2 w-full space-y-2 text-xs">
       <Input
         autoFocus
         aria-label="Project name"
@@ -448,14 +511,14 @@ function NewProjectButton({ onCreated }: { onCreated: () => void }) {
         placeholder="Description (optional)"
         value={desc}
         onChange={(e) => setDesc(e.target.value)}
-        className="min-h-[60px] text-xs"
+        className="min-h-[60px] text-sm"
       />
       {error && (
         <p className="text-destructive" role="alert">
           {error}
         </p>
       )}
-      <div className="flex justify-end gap-1">
+      <div className="flex flex-wrap justify-end gap-1">
         <Button
           type="button"
           variant="ghost"
@@ -513,7 +576,7 @@ function NewSubprojectButton({
       <Button
         variant="ghost"
         size="icon"
-        className="h-5 w-5"
+        className="h-11 w-11 md:h-8 md:w-8"
         onClick={() => setExpanded(true)}
         aria-label="New subproject"
       >
@@ -523,10 +586,7 @@ function NewSubprojectButton({
   }
 
   return (
-    <form
-      onSubmit={submit}
-      className="ml-2 mt-1 space-y-2 rounded-md border border-border bg-popover p-2 text-xs"
-    >
+    <form onSubmit={submit} className="my-2 w-full space-y-2 text-xs">
       <Input
         autoFocus
         aria-label="Subproject name"
@@ -547,7 +607,7 @@ function NewSubprojectButton({
           {error}
         </p>
       )}
-      <div className="flex justify-end gap-1">
+      <div className="flex flex-wrap justify-end gap-1">
         <Button
           type="button"
           variant="ghost"

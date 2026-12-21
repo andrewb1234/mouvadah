@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from sqlalchemy import delete
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
 from api.models.entities import Subproject, Ticket, TicketDependency
+from api.models.enums import TicketStatus
 
 
 def get_depends_on(session: Session, ticket_id: int) -> list[int]:
@@ -224,16 +226,17 @@ def build_ticket_read(session: Session, ticket: Ticket):
     )
 
 
-def is_ticket_ready(session: Session, ticket: Ticket) -> bool:
-    """A ticket is *ready* iff status==TODO and all depends_on tickets are DONE."""
-    from api.models.enums import TicketStatus
-
-    if ticket.status != TicketStatus.TODO:
-        return False
-    deps = get_depends_on(session, ticket.id)  # type: ignore[arg-type]
-    if not deps:
-        return True
-    dep_tickets = session.exec(
-        select(Ticket).where(Ticket.id.in_(deps))
-    ).all()
-    return all(t.status == TicketStatus.DONE for t in dep_tickets)
+def ticket_ready_clause():
+    """Use the same dependency predicate for queue reads and atomic claims."""
+    dependency = aliased(Ticket)
+    has_unmet_dependency = (
+        select(TicketDependency.ticket_id)
+        .join(dependency, TicketDependency.depends_on_ticket_id == dependency.id)
+        .where(
+            TicketDependency.ticket_id == Ticket.id,
+            dependency.status != TicketStatus.DONE,
+        )
+        .correlate(Ticket)
+        .exists()
+    )
+    return (Ticket.status == TicketStatus.TODO) & ~has_unmet_dependency

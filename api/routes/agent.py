@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Query
 from fastapi.responses import PlainTextResponse
+from sqlalchemy.orm import defer
 from sqlmodel import select
 
 from api.auth import CurrentUser
@@ -143,6 +144,7 @@ def get_agent_knowledge_map(
     project = require_project(session, user, project_id)
     query = (
         select(KnowledgeNode)
+        .options(defer(KnowledgeNode.content, raiseload=True))
         .where(KnowledgeNode.project_id == project_id)
         .order_by(KnowledgeNode.created_at, KnowledgeNode.id)
     )

@@ -6,7 +6,6 @@ from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Request, status
 from sqlalchemy import update
-from sqlalchemy.orm import aliased
 from sqlmodel import select
 
 from api.auth import CurrentUser
@@ -20,7 +19,7 @@ from api.authorization import (
 )
 from api.dependencies import SessionDep
 from api.events import Event, get_broadcaster
-from api.models.entities import AuditLog, Comment, Subproject, Ticket, TicketDependency
+from api.models.entities import AuditLog, Comment, Subproject, Ticket
 from api.models.enums import (
     ActorRole,
     AuditAction,
@@ -43,6 +42,7 @@ from api.utils.ticket_deps import (
     build_ticket_read,
     delete_ticket_dependencies,
     resolve_ticket_refs,
+    ticket_ready_clause,
     validate_and_set_deps,
 )
 
@@ -298,19 +298,10 @@ _DEFAULT_LEASE_SECONDS = 600  # 10 minutes
 
 
 def _claim_ticket_atomic(session, ticket_id: int, worker_id: str, now) -> bool:
-    dependency = aliased(Ticket)
-    has_unmet_dependency = (
-        select(TicketDependency.ticket_id)
-        .join(dependency, TicketDependency.depends_on_ticket_id == dependency.id)
-        .where(TicketDependency.ticket_id == ticket_id)
-        .where(dependency.status != TicketStatus.DONE)
-        .exists()
-    )
     claim = session.execute(
         update(Ticket)
         .where(Ticket.id == ticket_id)
-        .where(Ticket.status == TicketStatus.TODO)
-        .where(~has_unmet_dependency)
+        .where(ticket_ready_clause())
         .values(
             status=TicketStatus.IN_PROGRESS,
             claimed_by=worker_id,

@@ -1,3 +1,4 @@
+import { useLiveEvent } from "@/hooks/useSSE";
 import { useWorkspace } from "@/context/WorkspaceContext";
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Loader2, RefreshCw, Save, Trash2 } from "lucide-react";
@@ -21,7 +22,7 @@ import {
 } from "@/lib/api";
 import { useAsync } from "@/hooks/useAsync";
 import { cn } from "@/lib/utils";
-import type { SSEPayload, TicketDetail } from "@/types";
+import type { TicketDetail } from "@/types";
 import { CommentThread } from "@/components/CommentThread";
 import { MetadataPane } from "@/components/MetadataPane";
 import { GitHubTicketLinks } from "@/components/GitHubTicketLinks";
@@ -29,10 +30,9 @@ import { GitHubTicketLinks } from "@/components/GitHubTicketLinks";
 interface Props {
   ticketId: number | null;
   onClose: () => void;
-  lastEvent: SSEPayload | null;
 }
 
-export function TicketModal({ ticketId, onClose, lastEvent }: Props) {
+export function TicketModal({ ticketId, onClose }: Props) {
   const { activeProjectId, refreshAccess } = useWorkspace();
   const isOpen = ticketId != null;
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -69,8 +69,8 @@ export function TicketModal({ ticketId, onClose, lastEvent }: Props) {
     setRemoteUpdatePending(false);
   }, [ticketId]);
 
-  useEffect(() => {
-    if (!lastEvent || ticketId == null) return;
+  useLiveEvent((lastEvent) => {
+    if (ticketId == null) return;
     const concernsTicket =
       lastEvent.action === "SYNC_REQUIRED" ||
       (lastEvent.entity === "ticket" && lastEvent.entity_id === ticketId);
@@ -85,8 +85,7 @@ export function TicketModal({ ticketId, onClose, lastEvent }: Props) {
       if (hasUnsavedChanges) setRemoteUpdatePending(true);
       else ticket.refetch();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastEvent, ticketId, hasUnsavedChanges]);
+  });
 
   function requestClose() {
     if (
@@ -400,7 +399,14 @@ function TicketBody({
             </div>
           </section>
 
-          {ticket.project_id && <GitHubTicketLinks key={ticket.id} ticketId={ticket.id} projectId={ticket.project_id} canEdit={Boolean(project?.can_edit)} />}
+          {ticket.project_id && (
+            <GitHubTicketLinks
+              key={ticket.id}
+              ticketId={ticket.id}
+              projectId={ticket.project_id}
+              canEdit={Boolean(project?.can_edit)}
+            />
+          )}
 
           <section
             aria-labelledby={`ticket-${ticket.id}-discussion-heading`}

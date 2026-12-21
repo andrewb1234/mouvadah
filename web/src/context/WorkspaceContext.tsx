@@ -3,6 +3,7 @@ import { useAsync, clearAsyncCache } from "@/hooks/useAsync";
 import type { Project } from "@/types";
 import {
   createContext,
+  startTransition,
   useCallback,
   useEffect,
   useContext,
@@ -49,7 +50,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     string | null
   >(null);
   const [activeTicketId, setActiveTicketId] = useState<number | null>(null);
-  const [view, setView] = useState<WorkspaceView>("control");
+  const [view, setViewRaw] = useState<WorkspaceView>("control");
+  const setView = useCallback((next: WorkspaceView) => {
+    startTransition(() => setViewRaw(next));
+  }, []);
 
   const [accessRevision, setAccessRevision] = useState(0);
   const current = useAsync(
@@ -104,7 +108,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveSubprojectIdRaw(null);
       setActiveSubprojectName(null);
       setActiveTicketId(null);
-      setView("control");
+      setViewRaw("control");
     },
     [],
   );
@@ -114,13 +118,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveSubprojectIdRaw(id);
       setActiveSubprojectName(id == null ? null : name);
       setActiveTicketId(null);
-      if (id != null) setView("subproject");
+      if (id != null) setViewRaw("subproject");
     },
     [],
   );
 
   const openTicket = useCallback((id: number | null) => {
-    setActiveTicketId(id);
+    if (id == null) setActiveTicketId(null);
+    else startTransition(() => setActiveTicketId(id));
   }, []);
 
   useEffect(() => {
@@ -131,7 +136,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       );
       setActiveSubprojectIdRaw(null);
       setActiveTicketId(null);
-      setView("control");
+      setViewRaw("control");
       refreshAccess();
     };
     window.addEventListener("popstate", onPop);

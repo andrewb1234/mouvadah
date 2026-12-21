@@ -1,5 +1,6 @@
 import {
   createContext,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
@@ -37,18 +38,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let active = true;
     Promise.all([
       getMe().catch(() => null),
       getAuthProviders().catch(() => ({
         google: false,
         local_api_key: false,
       })),
-    ])
-      .then(([currentUser, configuredProviders]) => {
+    ]).then(([currentUser, configuredProviders]) => {
+      if (!active) return;
+      // Keep the existing loading view while the selected route downloads.
+      startTransition(() => {
         setUser(currentUser);
         setProviders(configuredProviders);
-      })
-      .finally(() => setLoading(false));
+        setLoading(false);
+      });
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const login = useCallback(() => {

@@ -9,9 +9,10 @@ from sqlmodel import select
 from api.auth import CurrentUser
 from api.authorization import (
     ensure_personal_workspace,
-    accessible_projects_query,
     project_read,
+    read_accessible_projects,
     require_project,
+    require_project_read,
     require_workspace,
 )
 from api.dependencies import SessionDep
@@ -28,7 +29,6 @@ from api.models.entities import (
     Subproject,
     Ticket,
     Workspace,
-    WorkspaceMembership,
 )
 from api.models.enums import (
     KnowledgeNodeStatus,
@@ -64,11 +64,8 @@ _CONTROL_ROOM_CONTEXT_PREVIEW_CHARS = 280
 def list_projects(
     session: SessionDep,
     user: CurrentUser,
-) -> list[Project]:
-    return [
-        project_read(session, user, project)
-        for project in session.exec(accessible_projects_query(user)).all()
-    ]
+) -> list[ProjectRead]:
+    return read_accessible_projects(session, user)
 
 
 @router.post(
@@ -142,8 +139,8 @@ def get_project(
     project_id: int,
     session: SessionDep,
     user: CurrentUser,
-) -> Project:
-    return project_read(session, user, require_project(session, user, project_id))
+) -> ProjectRead:
+    return require_project_read(session, user, project_id)
 
 
 def _control_room_ticket_refs(
@@ -162,7 +159,14 @@ def _control_room_ticket_refs(
             case((Ticket.status == TicketStatus.BLOCKED, 0), else_=1),
         )
     rows = session.exec(
-        select(Ticket, Subproject.name)
+        select(
+            Ticket.id,
+            Ticket.title,
+            Ticket.status,
+            Ticket.assignee,
+            Ticket.subproject_id,
+            Subproject.name.label("subproject_name"),
+        )
         .join(Subproject, Ticket.subproject_id == Subproject.id)  # type: ignore[arg-type]
         .where(
             Subproject.project_id == project_id,
@@ -171,17 +175,7 @@ def _control_room_ticket_refs(
         .order_by(*ordering)
         .limit(limit)
     ).all()
-    return [
-        TicketRef(
-            id=ticket.id,  # type: ignore[arg-type]
-            title=ticket.title,
-            status=ticket.status,
-            assignee=ticket.assignee,
-            subproject_id=ticket.subproject_id,
-            subproject_name=subproject_name,
-        )
-        for ticket, subproject_name in rows
-    ]
+    return [TicketRef.model_validate(row) for row in rows]
 
 
 @router.get(
@@ -204,7 +198,7 @@ def get_control_room_summary(
     consistent read. A concurrent mutation can be reflected by the next
     project-scoped invalidation and summary refresh.
     """
-    project = require_project(session, user, project_id)
+    require_project_read(session, user, project_id)
 
     subproject_rows = list(
         session.exec(
@@ -223,95 +217,52 @@ def get_control_room_summary(
         ).all()
     )
 
-    status_counts = {status: 0 for status in TicketStatus}
-    for ticket_status, count in session.exec(
-        select(Ticket.status, func.count(Ticket.id))
-        .join(Subproject, Ticket.subproject_id == Subproject.id)  # type: ignore[arg-type]
-        .where(Subproject.project_id == project_id)
-        .group_by(Ticket.status)
-    ).all():
-        status_counts[ticket_status] = int(count)
-
-    assignee_counts = {assignee: 0 for assignee in TicketAssignee}
-    for assignee, count in session.exec(
-        select(Ticket.assignee, func.count(Ticket.id))
-        .join(Subproject, Ticket.subproject_id == Subproject.id)  # type: ignore[arg-type]
-        .where(Subproject.project_id == project_id)
-        .group_by(Ticket.assignee)
-    ).all():
-        assignee_counts[assignee] = int(count)
-
-    moving_case = case(
-        (Ticket.status == TicketStatus.IN_PROGRESS, 1),
-        else_=0,
-    )
-    attention_case = case(
-        (
-            Ticket.status.in_((TicketStatus.BLOCKED, TicketStatus.REVIEW)),
-            1,
-        ),
-        else_=0,
-    )
-    subproject_counts = [
-        ControlRoomSubprojectCounts(
-            subproject_id=subproject_id,
-            total=int(total),
-            moving=int(moving),
-            attention=int(attention),
-        )
-        for subproject_id, total, moving, attention in session.exec(
-            select(
-                Ticket.subproject_id,
-                func.count(Ticket.id),
-                func.coalesce(func.sum(moving_case), 0),
-                func.coalesce(func.sum(attention_case), 0),
-            )
-            .join(Subproject, Ticket.subproject_id == Subproject.id)  # type: ignore[arg-type]
-            .where(Subproject.project_id == project_id)
-            .group_by(Ticket.subproject_id)
-        ).all()
-    ]
-
+    # One grouped scan feeds all three charts and both focal list totals.
     attention_filter = (TicketStatus.BLOCKED, TicketStatus.REVIEW)
-    attention_total = int(
-        session.exec(
-            select(func.count(Ticket.id))
-            .join(Subproject, Ticket.subproject_id == Subproject.id)  # type: ignore[arg-type]
-            .where(
-                Subproject.project_id == project_id,
-                Ticket.status.in_(attention_filter),
+    status_counts = {status: 0 for status in TicketStatus}
+    assignee_counts = {assignee: 0 for assignee in TicketAssignee}
+    subproject_counts: dict[int, ControlRoomSubprojectCounts] = {}
+    for subproject_id, ticket_status, assignee, count in session.exec(
+        select(
+            Ticket.subproject_id, Ticket.status, Ticket.assignee, func.count(Ticket.id)
+        )
+        .join(Subproject, Ticket.subproject_id == Subproject.id)  # type: ignore[arg-type]
+        .where(Subproject.project_id == project_id)
+        .group_by(Ticket.subproject_id, Ticket.status, Ticket.assignee)
+        .order_by(Ticket.subproject_id)
+    ):
+        status_counts[ticket_status] += count
+        assignee_counts[assignee] += count
+        if subproject_id not in subproject_counts:
+            subproject_counts[subproject_id] = ControlRoomSubprojectCounts(
+                subproject_id=subproject_id
             )
-        ).one()
-    )
-    in_flight_total = int(
-        session.exec(
-            select(func.count(Ticket.id))
-            .join(Subproject, Ticket.subproject_id == Subproject.id)  # type: ignore[arg-type]
-            .where(
-                Subproject.project_id == project_id,
-                Ticket.status == TicketStatus.IN_PROGRESS,
-            )
-        ).one()
-    )
+        counts = subproject_counts[subproject_id]
+        counts.total += count
+        if ticket_status == TicketStatus.IN_PROGRESS:
+            counts.moving += count
+        elif ticket_status in attention_filter:
+            counts.attention += count
 
-    stale_knowledge_count = int(
-        session.exec(
-            select(func.count(KnowledgeNode.id)).where(
+    # Keep the final access check within the read budget. Independent counts
+    # share a round trip, without multiplying rows through a proposals join.
+    stale_knowledge_count, pending_proposal_count = session.exec(
+        select(
+            select(func.count(KnowledgeNode.id))
+            .where(
                 KnowledgeNode.project_id == project_id,
                 KnowledgeNode.status == KnowledgeNodeStatus.STALE,
             )
-        ).one()
-    )
-    pending_proposal_count = int(
-        session.exec(
+            .scalar_subquery(),
             select(func.count(KnowledgeProposal.id))
             .join(KnowledgeNode, KnowledgeProposal.node_id == KnowledgeNode.id)  # type: ignore[arg-type]
             .where(
                 KnowledgeNode.project_id == project_id,
                 KnowledgeProposal.status == "PENDING",
             )
-        ).one()
-    )
+            .scalar_subquery(),
+        )
+    ).one()
     resumable_sessions = list(
         session.exec(
             select(AgentSession)
@@ -321,13 +272,28 @@ def get_control_room_summary(
                 AgentSession.handoff_note.is_not(None),
                 func.trim(AgentSession.handoff_note) != "",
             )
-            .order_by(AgentSession.started_at.desc())  # type: ignore[union-attr]
+            .order_by(AgentSession.started_at.desc(), AgentSession.id.desc())  # type: ignore[union-attr]
             .limit(_CONTROL_ROOM_HANDOFF_LIMIT)
         ).all()
     )
 
+    attention_tickets = _control_room_ticket_refs(
+        session,
+        project_id,
+        statuses=attention_filter,
+        limit=_CONTROL_ROOM_FOCAL_TICKET_LIMIT,
+        blocked_first=True,
+    )
+    in_flight_tickets = _control_room_ticket_refs(
+        session,
+        project_id,
+        statuses=(TicketStatus.IN_PROGRESS,),
+        limit=_CONTROL_ROOM_FOCAL_TICKET_LIMIT,
+    )
+    # Membership or workspace visibility may have changed during the reads.
+    # Recheck after all queries and return the latest effective permissions.
     return ControlRoomSummary(
-        project=project_read(session, user, project),
+        project=require_project_read(session, user, project_id),
         subprojects=[
             ControlRoomSubprojectRead(
                 id=subproject_id,
@@ -344,22 +310,11 @@ def get_control_room_summary(
         ],
         ticket_status_counts=status_counts,
         ticket_assignee_counts=assignee_counts,
-        subproject_ticket_counts=subproject_counts,
-        attention_tickets=_control_room_ticket_refs(
-            session,
-            project_id,
-            statuses=attention_filter,
-            limit=_CONTROL_ROOM_FOCAL_TICKET_LIMIT,
-            blocked_first=True,
-        ),
-        attention_total=attention_total,
-        in_flight_tickets=_control_room_ticket_refs(
-            session,
-            project_id,
-            statuses=(TicketStatus.IN_PROGRESS,),
-            limit=_CONTROL_ROOM_FOCAL_TICKET_LIMIT,
-        ),
-        in_flight_total=in_flight_total,
+        subproject_ticket_counts=list(subproject_counts.values()),
+        attention_tickets=attention_tickets,
+        attention_total=sum(status_counts[status] for status in attention_filter),
+        in_flight_tickets=in_flight_tickets,
+        in_flight_total=status_counts[TicketStatus.IN_PROGRESS],
         stale_knowledge_count=stale_knowledge_count,
         pending_proposal_count=pending_proposal_count,
         resumable_sessions=[

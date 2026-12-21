@@ -411,6 +411,7 @@ class HeartbeatPayload(BaseModel):
 
 
 class KnowledgeNodeCreate(BaseModel):
+    expected_parent_updated_at: Optional[datetime] = None
     title: str = Field(min_length=1, max_length=200)
     node_type: KnowledgeNodeType = KnowledgeNodeType.RAW
     content: LongText = ""
@@ -422,6 +423,9 @@ class KnowledgeNodeCreate(BaseModel):
 
 
 class KnowledgeNodeUpdate(BaseModel):
+    expected_updated_at: Optional[datetime] = Field(
+        default=None, description="Reject stale edits using the last read updated_at."
+    )
     title: Optional[str] = Field(default=None, min_length=1, max_length=200)
     node_type: Optional[KnowledgeNodeType] = None
     status: Optional[KnowledgeNodeStatus] = None
@@ -434,7 +438,9 @@ class KnowledgeNodeUpdate(BaseModel):
     )
 
 
-class KnowledgeNodeRead(BaseModel):
+class KnowledgeNodeOutline(BaseModel):
+    """Metadata for rendering the knowledge tree before opening a node."""
+
     model_config = ConfigDict(from_attributes=True)
 
     actor_user_id: Optional[int] = None
@@ -446,11 +452,14 @@ class KnowledgeNodeRead(BaseModel):
     node_type: KnowledgeNodeType
     status: KnowledgeNodeStatus = KnowledgeNodeStatus.CURRENT
     superseded_by: Optional[int] = None
-    content: str
-    source_refs: list[str] = Field(default_factory=list)
     created_by: ActorRole
     created_at: datetime
     updated_at: datetime
+
+
+class KnowledgeNodeRead(KnowledgeNodeOutline):
+    content: str
+    source_refs: list[str] = Field(default_factory=list)
 
 
 # ---- Context trails ------------------------------------------------------
@@ -507,6 +516,10 @@ class KnowledgeProposalCreate(BaseModel):
 
 
 class KnowledgeProposalReview(BaseModel):
+    project_id: Optional[int] = None
+    node_id: Optional[int] = None
+    expected_created_at: Optional[datetime] = None
+    expected_updated_at: Optional[datetime] = None
     action: Literal["accept", "reject"]
     reviewed_by: str = Field(default="HUMAN", max_length=200)
 

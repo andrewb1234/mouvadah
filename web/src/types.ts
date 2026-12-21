@@ -126,6 +126,7 @@ export interface TicketDetail extends Ticket {
 }
 
 export interface SSEPayload {
+  project_id?: number | null;
   action: SSEAction;
   entity: string;
   entity_id: number;

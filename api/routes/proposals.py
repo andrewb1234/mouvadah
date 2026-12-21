@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, status
+from sqlalchemy import update
 from sqlmodel import select
 
 from api.auth import CurrentUser
@@ -16,6 +17,7 @@ from api.dependencies import SessionDep
 from api.events import Event, get_broadcaster
 from api.models.entities import KnowledgeNode, KnowledgeProposal
 from api.models.enums import SSEAction
+from api.routes.knowledge import _apply_node_update, _utc_revision, _validate_parent
 from api.schemas import (
     KnowledgeProposalCreate,
     KnowledgeProposalRead,
@@ -140,15 +142,30 @@ async def review_proposal(
         proposal.node_id,
         write=True,
     )
+    if (
+        (payload.project_id is not None and payload.project_id != proposal_node.project_id)
+        or (payload.node_id is not None and payload.node_id != proposal.node_id)
+        or (
+            payload.expected_created_at is not None
+            and _utc_revision(payload.expected_created_at) != proposal.created_at
+        )
+    ):
+        raise HTTPException(status_code=404, detail="Proposal not found.")
     if proposal.status != "PENDING":
         raise HTTPException(status_code=409, detail="Proposal is already reviewed.")
 
-    proposal.status = "ACCEPTED" if payload.action == "accept" else "REJECTED"
-    proposal.reviewed_by = user.name
-    proposal.reviewed_at = utcnow()
-
     if payload.action == "accept":
         node = proposal_node
+        # Older clients do not send a node revision. They may still accept
+        # a fresh proposal, but not implicitly overwrite an intervening edit.
+        expected = payload.expected_updated_at
+        if expected is None:
+            if node.updated_at > proposal.created_at:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Node changed since proposal. Review the latest version before accepting.",
+                )
+            expected = node.updated_at
         allowed_fields = {
             "title",
             "node_type",
@@ -158,11 +175,10 @@ async def review_proposal(
             "parent_id",
             "superseded_by",
         }
+        changes = {}
         for key, value in proposal.proposed_changes.items():
             if key in allowed_fields:
                 if key == "parent_id" and value is not None:
-                    from api.routes.knowledge import _validate_parent
-
                     _validate_parent(session, node.project_id, value, self_id=node.id)
                 if key == "superseded_by" and value is not None:
                     superseding_node = session.exec(
@@ -179,15 +195,29 @@ async def review_proposal(
                                 "in this project."
                             ),
                         )
-                setattr(node, key, value)
-        from api.utils.time import utcnow as _utcnow
+                changes[key] = value
+        _apply_node_update(session, node, user, changes, expected)
 
-        node.actor_user_id = user.id
-        node.actor_name = user.name
-        node.updated_at = _utcnow()
-        session.add(node)
-
-    session.add(proposal)
+    # A concurrent review can win after the ORM read. Only its decision
+    # may commit; a losing accept must also roll back the node update.
+    decision = session.execute(
+        update(KnowledgeProposal)
+        .where(
+            KnowledgeProposal.id == proposal_id,
+            KnowledgeProposal.node_id == proposal.node_id,
+            KnowledgeProposal.created_at == proposal.created_at,
+            KnowledgeProposal.status == "PENDING",
+        )
+        .values(
+            status="ACCEPTED" if payload.action == "accept" else "REJECTED",
+            reviewed_by=user.name,
+            reviewed_at=utcnow(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if decision.rowcount != 1:
+        session.rollback()
+        raise HTTPException(status_code=409, detail="Proposal is already reviewed.")
     session.commit()
     session.refresh(proposal)
 

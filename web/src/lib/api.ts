@@ -382,8 +382,20 @@ export const getContextTrail = (projectId: number, query: string, limit = 6) =>
     `/projects/${projectId}/knowledge/context-trail?query=${encodeURIComponent(query)}&limit=${limit}`,
   );
 
-export const getKnowledgeNode = (id: number) =>
-  request<KnowledgeNode>(`/knowledge/${id}`);
+const nodePath = (projectId: number, id: number) =>
+  `/knowledge/${id}?project_id=${projectId}`;
+
+export async function getKnowledgeNode(projectId: number, id: number) {
+  const node = await request<KnowledgeNode>(nodePath(projectId, id));
+  return verifyNode(node, projectId, id);
+}
+
+function verifyNode(node: KnowledgeNode, projectId: number, id: number) {
+  if (node.project_id !== projectId || node.id !== id) {
+    throw new Error("The response does not match the selected knowledge node.");
+  }
+  return node;
+}
 
 export const createKnowledgeNode = (
   projectId: number,
@@ -392,6 +404,7 @@ export const createKnowledgeNode = (
     node_type?: KnowledgeNodeType;
     content?: string;
     parent_id?: number | null;
+    expected_parent_updated_at?: string;
     source_refs?: string[];
   },
 ) =>
@@ -400,13 +413,15 @@ export const createKnowledgeNode = (
     body: JSON.stringify(payload),
   });
 
-export const listKnowledgeNodesAll = (projectId: number) =>
-  request<KnowledgeNode[]>(
-    `/projects/${projectId}/knowledge?include_stale=true`,
+export const listKnowledgeOutline = (projectId: number) =>
+  request<Omit<KnowledgeNode, "content" | "source_refs">[]>(
+    `/projects/${projectId}/knowledge?include_stale=true&outline=true`,
   );
 
 export const updateKnowledgeNode = (
+  projectId: number,
   id: number,
+  expectedUpdatedAt: string,
   payload: Partial<{
     title: string;
     node_type: KnowledgeNodeType;
@@ -417,13 +432,20 @@ export const updateKnowledgeNode = (
     source_refs: string[];
   }>,
 ) =>
-  request<KnowledgeNode>(`/knowledge/${id}`, {
+  request<KnowledgeNode>(nodePath(projectId, id), {
     method: "PATCH",
-    body: JSON.stringify(payload),
-  });
+    body: JSON.stringify({ ...payload, expected_updated_at: expectedUpdatedAt }),
+  }).then((node) => verifyNode(node, projectId, id));
 
-export const deleteKnowledgeNode = (id: number) =>
-  request<void>(`/knowledge/${id}`, { method: "DELETE" });
+export const deleteKnowledgeNode = (
+  projectId: number,
+  id: number,
+  revision: string,
+) =>
+  request<void>(
+    `${nodePath(projectId, id)}&expected_updated_at=${encodeURIComponent(revision)}`,
+    { method: "DELETE" },
+  );
 
 export const getTicketsForNode = (nodeId: number) =>
   request<TicketRef[]>(`/tickets/knowledge/${nodeId}/tickets`);
@@ -449,10 +471,20 @@ export const reviewProposal = (
   proposalId: number,
   action: "accept" | "reject",
   reviewedBy = "HUMAN",
+  review?: {
+    project_id: number;
+    node_id: number;
+    expected_created_at: string;
+    expected_updated_at?: string;
+  },
 ) =>
   request<KnowledgeProposal>(`/knowledge/proposals/${proposalId}`, {
     method: "PATCH",
-    body: JSON.stringify({ action, reviewed_by: reviewedBy }),
+    body: JSON.stringify({
+      action,
+      reviewed_by: reviewedBy,
+      ...review,
+    }),
   });
 
 // ---- Agent sessions -------------------------------------------------------

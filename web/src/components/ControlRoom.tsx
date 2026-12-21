@@ -1,8 +1,8 @@
-import { useEffect, useRef } from "react";
+import { affectsSummary } from "@/hooks/liveEvents";
+import { useLiveEvent } from "@/hooks/useSSE";
 import {
   ArrowRight,
   BookOpenCheck,
-  CircleAlert,
   CircleCheck,
   Clock3,
   GitBranch,
@@ -15,7 +15,6 @@ import { getControlRoomSummary } from "@/lib/api";
 import type {
   AgentSession,
   ControlRoomSummary,
-  SSEPayload,
   TicketAssignee,
   TicketRef,
   TicketStatus,
@@ -30,7 +29,6 @@ import {
 
 interface ControlRoomProps {
   projectId: number;
-  lastEvent: SSEPayload | null;
 }
 
 const ticketStatuses: TicketStatus[] = [
@@ -41,9 +39,17 @@ const ticketStatuses: TicketStatus[] = [
   "DONE",
 ];
 
+const statusColors: Record<TicketStatus, string> = {
+  TODO: "bg-status-todo-border",
+  IN_PROGRESS: "bg-status-progress-border",
+  BLOCKED: "bg-status-blocked-border",
+  REVIEW: "bg-status-review-border",
+  DONE: "bg-status-done-border",
+};
+
 const assignees: TicketAssignee[] = ["HUMAN", "AGENT", "UNASSIGNED"];
 
-export function ControlRoom({ projectId, lastEvent }: ControlRoomProps) {
+export function ControlRoom({ projectId }: ControlRoomProps) {
   const { openTicket, setActiveSubprojectId, setView } = useWorkspace();
   const summary = useAsync<ControlRoomSummary>(
     () => getControlRoomSummary(projectId),
@@ -51,261 +57,260 @@ export function ControlRoom({ projectId, lastEvent }: ControlRoomProps) {
     { cacheKey: `control-room:${projectId}` },
   );
   const data = summary.data;
-  const latestSummaryRef = useRef<ControlRoomSummary | undefined>(data);
-  latestSummaryRef.current = data;
-
-  useEffect(() => {
-    if (!lastEvent) return;
-    if (lastEvent.action === "SYNC_REQUIRED") {
-      summary.refetch();
-      return;
-    }
-    const isTicketForProject =
-      lastEvent.entity === "ticket" &&
-      (latestSummaryRef.current === undefined ||
-        latestSummaryRef.current.subprojects.some(
-          (subproject) => subproject.id === lastEvent.parent_id,
-        ));
-    const isProjectEvent =
-      (lastEvent.entity === "project" && lastEvent.entity_id === projectId) ||
-      (lastEvent.entity !== "project" &&
-        lastEvent.entity !== "ticket" &&
-        lastEvent.parent_id === projectId);
-    if (isProjectEvent || isTicketForProject) summary.refetch();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastEvent, projectId]);
+  const subprojectCounts = new Map(
+    data?.subproject_ticket_counts.map((count) => [count.subproject_id, count]),
+  );
+  useLiveEvent((event) => {
+    if (affectsSummary(event, projectId)) summary.refetch();
+  });
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto w-full max-w-[1480px] space-y-6 px-4 py-6 sm:px-6 lg:px-8">
+      <div className="mx-auto w-full max-w-6xl space-y-7 px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
         <section aria-labelledby="control-room-title">
-          <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-end">
+          <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <h2
                 id="control-room-title"
-                className="text-2xl font-semibold tracking-tight sm:text-3xl"
+                className="text-xl font-semibold tracking-tight sm:text-2xl"
               >
                 Control Room
               </h2>
-              {data ? (
-                <p className="mt-2 line-clamp-2 max-w-3xl break-words text-sm leading-relaxed text-muted-foreground">
-                  <span className="font-semibold text-foreground">
-                    {data.project.name}
-                  </span>
-                  {data.project.description?.trim()
-                    ? ` — ${data.project.description.trim()}`
-                    : ""}
-                </p>
-              ) : (
-                <p className="mt-2 text-sm text-muted-foreground">
-                  Current work, decisions, and next actions.
-                </p>
-              )}
             </div>
-            <Button
-              variant="outline"
-              onClick={summary.refetch}
-            >
-              <RefreshCcw className="h-4 w-4" aria-hidden />
+            <Button variant="outline" size="sm" onClick={summary.refetch}>
+              <RefreshCcw
+                className={summary.loading ? "h-4 w-4 animate-spin" : "h-4 w-4"}
+                aria-hidden
+              />
+              {summary.loading && data && (
+                <span className="sr-only" role="status">
+                  Refreshing
+                </span>
+              )}
               Refresh
             </Button>
           </div>
+          {data && (
+            <p className="mt-2 line-clamp-2 max-w-3xl break-words text-sm leading-relaxed text-muted-foreground">
+              {data.project.description?.trim() || data.project.name}
+            </p>
+          )}
         </section>
 
-        <AsyncSection
-          title="Project state"
-          loading={summary.loading}
-          error={summary.error}
-          onRetry={summary.refetch}
-        >
-          {data && (
-            <div className="space-y-3">
-              <div className="grid gap-3 xl:grid-cols-2">
-                <Surface radius="none" padding="md">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <h3 className="text-sm font-semibold">
-                        Needs your attention
-                      </h3>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        Blocked work first, then items awaiting human review.
-                      </p>
-                    </div>
-                    <CircleAlert
-                      className="h-5 w-5 shrink-0 text-brand-brass"
-                      aria-hidden
-                    />
-                  </div>
-                  <p className="sr-only" role="status" aria-live="polite">
-                    {data.attention_total}{" "}
-                    {data.attention_total === 1
-                      ? "ticket requires"
-                      : "tickets require"}{" "}
-                    human attention.
-                  </p>
-                  <TicketSummaryList
-                    tickets={data.attention_tickets}
-                    total={data.attention_total}
-                    emptyIcon={CircleCheck}
-                    emptyTitle="Nothing needs attention"
-                    emptyBody="No tickets are blocked or awaiting review."
-                    indicator="status"
-                    onOpen={openTicket}
-                  />
-                </Surface>
-
-                <Surface radius="none" padding="md">
-                  <div>
-                    <h3 className="text-sm font-semibold">Work in flight</h3>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      Active tickets and their current owners.
-                    </p>
-                  </div>
-                  <TicketSummaryList
-                    tickets={data.in_flight_tickets}
-                    total={data.in_flight_total}
-                    emptyIcon={CircleCheck}
-                    emptyTitle="No work in flight"
-                    emptyBody="No tickets are currently in progress."
-                    indicator="assignee"
-                    onOpen={openTicket}
-                  />
-                </Surface>
-              </div>
-
-              <dl
-                className="grid grid-cols-2 gap-px border border-border bg-border sm:grid-cols-5"
-                aria-label="Ticket status summary"
+        {summary.error ? (
+          <Surface role="alert">
+            <p className="text-sm font-semibold">
+              Could not load project state
+            </p>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {summary.error.message}
+            </p>
+            <Button
+              className="mt-4"
+              variant="outline"
+              size="sm"
+              onClick={summary.refetch}
+            >
+              Try again
+            </Button>
+          </Surface>
+        ) : !data ? (
+          <p
+            role="status"
+            className="flex items-center gap-2 text-sm text-muted-foreground"
+          >
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+            Loading project state…
+          </p>
+        ) : (
+          <>
+            <section aria-label="Project state">
+              <div
+                className="flex h-2 overflow-hidden rounded-sm bg-muted"
+                aria-hidden
               >
                 {ticketStatuses.map((status) => (
                   <div
                     key={status}
-                    className="flex min-w-0 items-center justify-between gap-2 bg-surface-subtle px-3 py-3 sm:block"
-                  >
-                    <dt className="min-w-0 text-xs text-muted-foreground">
+                    className={statusColors[status]}
+                    style={{ flex: data.ticket_status_counts[status] }}
+                  />
+                ))}
+              </div>
+              <dl
+                className="mt-3 flex flex-wrap gap-x-6 gap-y-2"
+                aria-label="Ticket status summary"
+              >
+                {ticketStatuses.map((status) => (
+                  <div key={status} className="flex items-center gap-2">
+                    <dt className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <span
+                        className={`h-2 w-2 rounded-sm ${statusColors[status]}`}
+                        aria-hidden
+                      />
                       {TICKET_STATUS_LABELS[status]}
                     </dt>
-                    <dd className="shrink-0 font-mono text-lg font-semibold sm:mt-2">
+                    <dd className="text-sm font-semibold tabular-nums">
                       {data.ticket_status_counts[status]}
                     </dd>
                   </div>
                 ))}
               </dl>
-            </div>
-          )}
-        </AsyncSection>
+            </section>
 
-        <AsyncSection
-          title="Subproject map"
-          loading={summary.loading}
-          error={summary.error}
-          onRetry={summary.refetch}
-        >
-          {data && (
-            <>
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,22rem),1fr))] gap-6 xl:gap-8">
+              <section className="min-w-0">
+                <div className="flex items-baseline justify-between gap-2 border-b pb-2">
+                  <h3 className="font-semibold">Needs your attention</h3>
+                  <span className="text-sm font-medium tabular-nums text-status-review-foreground">
+                    {data.attention_total}
+                  </span>
+                </div>
+                <p className="sr-only" role="status" aria-live="polite">
+                  {data.attention_total}{" "}
+                  {data.attention_total === 1
+                    ? "ticket requires"
+                    : "tickets require"}{" "}
+                  human attention.
+                </p>
+                <TicketSummaryList
+                  tickets={data.attention_tickets}
+                  total={data.attention_total}
+                  emptyIcon={CircleCheck}
+                  emptyTitle="Nothing needs attention"
+                  emptyBody="No tickets are blocked or awaiting review."
+                  indicator="status"
+                  onOpen={openTicket}
+                />
+              </section>
+              <section className="min-w-0">
+                <div className="flex items-baseline justify-between gap-2 border-b pb-2">
+                  <h3 className="font-semibold">Work in flight</h3>
+                  <span className="text-sm tabular-nums text-muted-foreground">
+                    {data.in_flight_total}
+                  </span>
+                </div>
+                <TicketSummaryList
+                  tickets={data.in_flight_tickets}
+                  total={data.in_flight_total}
+                  emptyIcon={CircleCheck}
+                  emptyTitle="No work in flight"
+                  emptyBody="No tickets are currently in progress."
+                  indicator="assignee"
+                  onOpen={openTicket}
+                />
+              </section>
+            </div>
+
+            <section aria-labelledby="control-room-subprojects">
+              <h3
+                id="control-room-subprojects"
+                className="border-b pb-2 font-semibold"
+              >
+                Subproject map
+              </h3>
               {data.subprojects.length === 0 ? (
-                <Surface radius="none" padding="lg">
-                  <EmptyState
-                    icon={GitBranch}
-                    title="No subprojects yet"
-                    body="Create a subproject from workspace navigation to give this project an execution boundary."
-                  />
-                </Surface>
+                <EmptyState
+                  icon={GitBranch}
+                  title="No subprojects yet"
+                  body="Create a subproject from workspace navigation to start tracking tickets."
+                />
               ) : (
-                <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                <div className="divide-y">
                   {data.subprojects.map((subproject) => {
-                    const scoped = data.subproject_ticket_counts.find(
-                      (count) => count.subproject_id === subproject.id,
-                    ) ?? {
-                      total: 0,
-                      moving: 0,
-                      attention: 0,
-                    };
+                    const scoped = subprojectCounts.get(subproject.id);
                     return (
                       <button
                         key={subproject.id}
                         type="button"
-                        className="focus-ring min-h-44 border border-border bg-surface p-4 text-left transition-colors hover:border-brand-brass hover:bg-accent/30"
+                        className="focus-ring group flex min-h-14 w-full items-center gap-4 py-3 text-left transition-colors hover:bg-accent/40"
                         onClick={() =>
-                          setActiveSubprojectId(
-                            subproject.id,
-                            subproject.name,
-                          )
+                          setActiveSubprojectId(subproject.id, subproject.name)
                         }
                       >
-                        <span className="flex items-center justify-between gap-3">
-                          <span className="font-mono text-xs text-status-review-foreground">
-                            {subproject.status}
+                        <span className="flex min-w-0 flex-1 flex-col gap-2 xl:flex-row xl:items-center xl:gap-6">
+                          <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap items-baseline gap-x-3">
+                              <span className="text-sm font-semibold [overflow-wrap:anywhere]">
+                                {subproject.name}
+                              </span>
+                              <span className="text-xs capitalize text-muted-foreground">
+                                {subproject.status.toLowerCase()}
+                              </span>
+                            </span>
+                            {subproject.context_preview && (
+                              <span className="mt-1 line-clamp-2 break-words text-xs leading-relaxed text-muted-foreground">
+                                {subproject.context_preview}
+                              </span>
+                            )}
                           </span>
-                          <ArrowRight
-                            className="h-4 w-4 text-muted-foreground"
-                            aria-hidden
-                          />
-                        </span>
-                        <span className="mt-4 block text-base font-semibold">
-                          {subproject.name}
-                        </span>
-                        <span className="mt-2 line-clamp-2 block text-xs leading-relaxed text-muted-foreground">
-                          {subproject.context_preview ||
-                            "No subproject context has been recorded."}
-                        </span>
-                        <span className="mt-4 flex flex-wrap gap-2 text-xs text-muted-foreground">
-                          <span>{scoped.total} total</span>
-                          <span aria-hidden>·</span>
-                          <span>
-                            {scoped.moving} moving
-                          </span>
-                          <span aria-hidden>·</span>
-                          <span>
-                            {scoped.attention} attention
+                          <span className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground xl:grid xl:grid-cols-3 xl:text-right">
+                            <span>{scoped?.total ?? 0} total</span>
+                            <span>{scoped?.moving ?? 0} moving</span>
+                            <span
+                              className={
+                                scoped?.attention
+                                  ? "text-status-review-foreground"
+                                  : undefined
+                              }
+                            >
+                              {scoped?.attention ?? 0} attention
+                            </span>
                           </span>
                         </span>
+                        <ArrowRight
+                          className="h-4 w-4 shrink-0 text-muted-foreground group-hover:text-foreground"
+                          aria-hidden
+                        />
                       </button>
                     );
                   })}
                 </div>
               )}
-            </>
-          )}
-        </AsyncSection>
+            </section>
+          </>
+        )}
 
         {data &&
-          (data.pending_proposal_count > 0 || data.stale_knowledge_count > 0) && (
-          <section aria-labelledby="control-room-knowledge-review">
-            <h3
-              id="control-room-knowledge-review"
-              className="mb-3 text-sm font-semibold"
-            >
-              Knowledge review
-            </h3>
-            <Surface
-              radius="none"
-              padding="md"
-              className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center"
-            >
-              <div>
-                <p className="text-sm font-semibold">
-                  {data.pending_proposal_count} pending{" "}
-                  {data.pending_proposal_count === 1 ? "proposal" : "proposals"} ·{" "}
-                  {data.stale_knowledge_count} stale{" "}
-                  {data.stale_knowledge_count === 1 ? "node" : "nodes"}
-                </p>
-                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                  Review proposed changes and context that may no longer be
-                  current.
-                </p>
-              </div>
-              <Button variant="outline" onClick={() => setView("knowledge")}>
-                Review Knowledge
-                <ArrowRight className="h-4 w-4" aria-hidden />
-              </Button>
-            </Surface>
-          </section>
-        )}
+          (data.pending_proposal_count > 0 ||
+            data.stale_knowledge_count > 0) && (
+            <section aria-labelledby="control-room-knowledge-review">
+              <h3
+                id="control-room-knowledge-review"
+                className="mb-3 font-semibold"
+              >
+                Knowledge review
+              </h3>
+              <Surface
+                radius="none"
+                padding="md"
+                className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center"
+              >
+                <div>
+                  <p className="text-sm font-semibold">
+                    {data.pending_proposal_count} pending{" "}
+                    {data.pending_proposal_count === 1
+                      ? "proposal"
+                      : "proposals"}{" "}
+                    · {data.stale_knowledge_count} stale{" "}
+                    {data.stale_knowledge_count === 1 ? "node" : "nodes"}
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                    Review proposed changes and context that may no longer be
+                    current.
+                  </p>
+                </div>
+                <Button variant="outline" onClick={() => setView("knowledge")}>
+                  Review Knowledge
+                  <ArrowRight className="h-4 w-4" aria-hidden />
+                </Button>
+              </Surface>
+            </section>
+          )}
 
         {data && data.resumable_sessions.length > 0 && (
           <section aria-labelledby="control-room-handoffs">
-            <h3 id="control-room-handoffs" className="mb-3 text-sm font-semibold">
+            <h3 id="control-room-handoffs" className="mb-3 font-semibold">
               Handoffs ready to resume
             </h3>
             <Surface radius="none" padding="md">
@@ -319,7 +324,7 @@ export function ControlRoom({ projectId, lastEvent }: ControlRoomProps) {
         )}
 
         {data && (
-          <details className="group border border-border bg-surface">
+          <details className="group border-y">
             <summary className="focus-ring flex min-h-12 cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-semibold marker:content-none">
               Project details
               <span className="text-xs font-normal text-muted-foreground group-open:hidden">
@@ -329,9 +334,11 @@ export function ControlRoom({ projectId, lastEvent }: ControlRoomProps) {
                 Hide
               </span>
             </summary>
-            <div className="grid gap-6 border-t border-border p-4 lg:grid-cols-[minmax(0,1fr)_auto]">
+            <div className="grid gap-6 border-t border-border p-4 xl:grid-cols-[minmax(0,1fr)_auto]">
               <div>
-                <p className="text-sm font-semibold">{data.project.name}</p>
+                <p className="break-words text-sm font-semibold">
+                  {data.project.name}
+                </p>
                 <p className="mt-2 max-w-3xl whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">
                   {data.project.description?.trim() ||
                     "No project brief has been recorded yet."}
@@ -360,50 +367,6 @@ export function ControlRoom({ projectId, lastEvent }: ControlRoomProps) {
   );
 }
 
-function AsyncSection({
-  title,
-  loading,
-  error,
-  onRetry,
-  children,
-}: {
-  title: string;
-  loading: boolean;
-  error: Error | null;
-  onRetry: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <section aria-labelledby={`control-room-${slug(title)}`}>
-      <div className="mb-3 flex min-h-9 items-center justify-between gap-3">
-        <h3
-          id={`control-room-${slug(title)}`}
-          className="text-sm font-semibold"
-        >
-          {title}
-        </h3>
-        {loading && (
-          <span className="flex items-center gap-2 text-xs text-muted-foreground">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-            Refreshing
-          </span>
-        )}
-      </div>
-      {error ? (
-        <Surface radius="none" padding="md" role="alert">
-          <p className="text-sm font-semibold">This section could not load.</p>
-          <p className="mt-1 text-xs text-muted-foreground">{error.message}</p>
-          <Button className="mt-4" variant="outline" size="sm" onClick={onRetry}>
-            Try again
-          </Button>
-        </Surface>
-      ) : (
-        children
-      )}
-    </section>
-  );
-}
-
 function EmptyState({
   icon: Icon,
   title,
@@ -414,12 +377,17 @@ function EmptyState({
   body: string;
 }) {
   return (
-    <div className="flex min-h-28 flex-col items-center justify-center px-4 py-6 text-center">
-      <Icon className="h-5 w-5 text-muted-foreground" aria-hidden />
-      <p className="mt-3 text-sm font-semibold">{title}</p>
-      <p className="mt-1 max-w-md text-xs leading-relaxed text-muted-foreground">
-        {body}
-      </p>
+    <div className="flex items-start gap-3 py-4">
+      <Icon
+        className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground"
+        aria-hidden
+      />
+      <div>
+        <p className="text-sm font-medium">{title}</p>
+        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+          {body}
+        </p>
+      </div>
     </div>
   );
 }
@@ -442,30 +410,24 @@ function TicketSummaryList({
   onOpen: (ticketId: number) => void;
 }) {
   if (tickets.length === 0) {
-    return (
-      <EmptyState
-        icon={emptyIcon}
-        title={emptyTitle}
-        body={emptyBody}
-      />
-    );
+    return <EmptyState icon={emptyIcon} title={emptyTitle} body={emptyBody} />;
   }
 
   return (
     <>
-      <ul className="mt-4 divide-y divide-border border-y border-border">
+      <ul className="divide-y divide-border">
         {tickets.map((ticket) => (
           <li key={ticket.id}>
             <button
               type="button"
-              className="focus-ring flex min-h-12 w-full flex-wrap items-center gap-x-3 gap-y-2 px-2 py-3 text-left hover:bg-accent/40 sm:flex-nowrap"
+              className="focus-ring flex min-h-12 w-full items-center gap-x-2 py-3 text-left hover:bg-accent/40 sm:gap-x-3"
               onClick={() => onOpen(ticket.id)}
             >
               <span className="shrink-0 font-mono text-xs text-muted-foreground">
                 #{ticket.id}
               </span>
-              <span className="min-w-0 flex-1 basis-[12rem]">
-                <span className="block truncate text-sm font-medium">
+              <span className="min-w-0 flex-1">
+                <span className="line-clamp-2 break-words text-sm font-medium">
                   {ticket.title}
                 </span>
                 <span className="mt-1 block truncate text-xs text-muted-foreground">
@@ -497,11 +459,7 @@ function TicketSummaryList({
   );
 }
 
-function SessionList({
-  sessions,
-}: {
-  sessions: AgentSession[];
-}) {
+function SessionList({ sessions }: { sessions: AgentSession[] }) {
   return (
     <div>
       <ul className="divide-y divide-border border-y border-border">
@@ -529,8 +487,4 @@ function SessionList({
       </ul>
     </div>
   );
-}
-
-function slug(value: string) {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, "-");
 }

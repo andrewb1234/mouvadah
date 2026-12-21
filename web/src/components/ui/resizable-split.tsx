@@ -26,6 +26,8 @@ interface ResizableSplitProps {
   storageKey?: string;
   separatorLabel?: string;
   collapseFirstBelowMd?: boolean;
+  /** Keep both panes mounted when narrow navigation shows one at a time. */
+  singlePane?: "first" | "second";
   first: React.ReactNode;
   second: React.ReactNode;
   className?: string;
@@ -42,6 +44,7 @@ export function ResizableSplit({
   storageKey,
   separatorLabel = "Resize pane",
   collapseFirstBelowMd = false,
+  singlePane,
   first,
   second,
   className,
@@ -145,7 +148,9 @@ export function ResizableSplit({
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
       const decrement =
-        direction === "horizontal" ? e.key === "ArrowLeft" : e.key === "ArrowUp";
+        direction === "horizontal"
+          ? e.key === "ArrowLeft"
+          : e.key === "ArrowUp";
       const increment =
         direction === "horizontal"
           ? e.key === "ArrowRight"
@@ -200,17 +205,21 @@ export function ResizableSplit({
       )}
     >
       <div
-        style={firstStyle}
+        style={singlePane ? undefined : firstStyle}
         className={cn(
           "flex min-h-0 min-w-0 overflow-hidden",
           collapseFirstBelowMd && "max-md:hidden",
+          singlePane === "first" && "flex-1",
+          singlePane === "second" && "hidden",
         )}
       >
         {first}
       </div>
       <div
         role="separator"
-        aria-orientation={direction === "horizontal" ? "vertical" : "horizontal"}
+        aria-orientation={
+          direction === "horizontal" ? "vertical" : "horizontal"
+        }
         aria-label={separatorLabel}
         aria-valuemin={minSize}
         aria-valuemax={maxSize}
@@ -229,6 +238,7 @@ export function ResizableSplit({
             : "h-1 cursor-row-resize",
           collapseFirstBelowMd && "max-md:hidden",
           dragging && "bg-primary",
+          singlePane && "hidden",
         )}
       >
         {/* Fat hit-area centered on the thin visual line. */}
@@ -241,7 +251,12 @@ export function ResizableSplit({
           )}
         />
       </div>
-      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+      <div
+        className={cn(
+          "flex min-h-0 min-w-0 flex-1 overflow-hidden",
+          singlePane === "first" && "hidden",
+        )}
+      >
         {second}
       </div>
     </div>
