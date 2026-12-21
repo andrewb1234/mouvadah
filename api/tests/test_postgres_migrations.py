@@ -57,6 +57,143 @@ def test_concurrent_ticket_creation_retries(postgres_engine, monkeypatch):
     exercise_concurrent_creates(postgres_engine, monkeypatch)
 
 
+def test_concurrent_node_updates(postgres_engine, monkeypatch):
+    from api.tests.test_knowledge import exercise_concurrent_node_updates
+
+    upgrade_database(postgres_engine)
+    exercise_concurrent_node_updates(postgres_engine, monkeypatch)
+
+
+@pytest.mark.parametrize("action", ["legacy", "proposal", "delete", "correction"])
+def test_delayed_node_write(postgres_engine, monkeypatch, action):
+    from api.tests.test_knowledge import exercise_delayed_node_write
+
+    upgrade_database(postgres_engine)
+    exercise_delayed_node_write(postgres_engine, monkeypatch, action)
+
+
+@pytest.mark.parametrize("winner", ["accept", "reject"])
+def test_opposing_proposal_decisions(postgres_engine, monkeypatch, winner):
+    from api.tests.test_knowledge import exercise_opposing_proposal_decisions
+
+    upgrade_database(postgres_engine)
+    exercise_opposing_proposal_decisions(postgres_engine, monkeypatch, winner)
+
+
+def test_control_room_rechecks_access_across_sessions(postgres_engine, monkeypatch):
+    from sqlalchemy import delete
+    from api.routes import projects as routes
+
+    upgrade_database(postgres_engine)
+    with Session(postgres_engine) as reader:
+        guest = User(google_id="guest", email="guest@example.test", name="Guest")
+        workspace = Workspace(name="Shared", slug="shared")
+        reader.add_all([guest, workspace])
+        reader.flush()
+        project = Project(name="Shared", workspace_id=workspace.id)
+        reader.add(project)
+        reader.flush()
+        reader.add(
+            ProjectMembership(
+                project_id=project.id, user_id=guest.id, created_by_user_id=guest.id
+            )
+        )
+        reader.commit()
+        original = routes._control_room_ticket_refs
+
+        revoked = False
+
+        def revoke_after_read(db, project_id, **kwargs):
+            nonlocal revoked
+            rows = original(db, project_id, **kwargs)
+            if not kwargs.get("blocked_first"):
+                with Session(postgres_engine) as writer:
+                    removed = writer.execute(
+                        delete(ProjectMembership).where(
+                            ProjectMembership.project_id == project_id,
+                            ProjectMembership.user_id == guest.id,
+                        )
+                    )
+                    assert removed.rowcount == 1
+                    writer.commit()
+                    revoked = True
+            return rows
+
+        monkeypatch.setattr(routes, "_control_room_ticket_refs", revoke_after_read)
+        with pytest.raises(HTTPException) as denied:
+            routes.get_control_room_summary(project.id, reader, guest)
+        assert revoked, "The writer must commit before the final access denial"
+        assert denied.value.status_code == 404
+
+
+def test_project_roles_order_and_mixed_dependency_claims(postgres_engine):
+    """Exercise the PostgreSQL joins, native enums, and correlated UPDATE."""
+    from api.authorization import read_accessible_projects
+    from api.models.entities import TicketDependency
+    from api.models.enums import TicketStatus
+    from api.routes.projects import get_control_room_summary
+    from api.routes.subprojects import get_subproject
+
+    upgrade_database(postgres_engine)
+    with Session(postgres_engine) as session:
+        user = User(google_id="reader", email="reader@example.test", name="Reader")
+        shared = Workspace(name="Shared", slug="shared")
+        other = Workspace(name="Other", slug="other")
+        session.add_all([user, shared, other])
+        session.flush()
+        session.add(
+            WorkspaceMembership(
+                workspace_id=shared.id, user_id=user.id, role=WorkspaceRole.VIEWER
+            )
+        )
+        now = utcnow()
+        projects = [
+            Project(name=f"P{i}", workspace_id=w.id, created_at=now)
+            for i, w in enumerate([shared, other, shared, other])
+        ]
+        session.add_all(projects)
+        session.flush()
+        for project, role in zip(projects[:2], ["EDITOR", "VIEWER"]):
+            session.add(
+                ProjectMembership(
+                    project_id=project.id,
+                    user_id=user.id,
+                    role=role,
+                    created_by_user_id=user.id,
+                )
+            )
+        session.flush()
+        rows = read_accessible_projects(session, user)
+        assert [r.id for r in rows] == [p.id for p in projects[:3]]
+        assert [(r.can_edit, r.can_leave) for r in rows] == [
+            (True, True), (False, True), (False, False)
+        ]
+
+        queue = Subproject(project_id=projects[0].id, name="Queue")
+        session.add(queue)
+        session.flush()
+        done, pending, blocked, ready = [
+            Ticket(subproject_id=queue.id, title=name)
+            for name in ["done", "pending", "blocked", "ready"]
+        ]
+        done.status = TicketStatus.DONE
+        pending.status = TicketStatus.REVIEW
+        session.add_all([done, pending, blocked, ready])
+        session.flush()
+        for ticket, dep in [(blocked, done), (blocked, pending), (ready, done)]:
+            session.add(TicketDependency(ticket_id=ticket.id, depends_on_ticket_id=dep.id))
+        session.flush()
+        eligible = get_subproject(queue.id, session, user, ready=True)
+        assert [t.id for t in eligible.tickets] == [ready.id]
+        assert not _claim_ticket_atomic(session, blocked.id, "worker", now)
+        assert _claim_ticket_atomic(session, ready.id, "worker", now)
+        assert not _claim_ticket_atomic(session, ready.id, "other", now)
+        summary = get_control_room_summary(projects[0].id, session, user)
+        assert summary.in_flight_total == summary.attention_total == 1
+        assert [t.id for t in summary.in_flight_tickets] == [ready.id]
+        assert [t.id for t in summary.attention_tickets] == [pending.id]
+
+
 def test_concurrent_github_delivery_receipts(postgres_engine, monkeypatch):
     """Provider retries racing across API workers persist one durable receipt."""
     import hashlib

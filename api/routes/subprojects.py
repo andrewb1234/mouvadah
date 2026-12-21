@@ -24,8 +24,8 @@ from api.utils.ticket_deps import (
     build_ticket_read,
     delete_ticket_dependencies,
     get_depends_on_map,
-    is_ticket_ready,
     resolve_ticket_refs,
+    ticket_ready_clause,
     validate_and_set_deps,
 )
 from api.utils.ticket_idempotency import creation_fingerprint, find_replay
@@ -41,15 +41,10 @@ def get_subproject(
     ready: bool = Query(default=False),
 ) -> SubprojectDetail:
     subproject = require_subproject(session, user, subproject_id)
-    tickets = list(
-        session.exec(
-            select(Ticket)
-            .where(Ticket.subproject_id == subproject_id)
-            .order_by(Ticket.id)
-        ).all()
-    )
+    query = select(Ticket).where(Ticket.subproject_id == subproject_id)
     if ready:
-        tickets = [t for t in tickets if is_ticket_ready(session, t)]
+        query = query.where(ticket_ready_clause())
+    tickets = session.exec(query.order_by(Ticket.id)).all()
     dep_map = get_depends_on_map(session, [t.id for t in tickets if t.id])  # type: ignore[arg-type]
     all_dep_ids = sorted({dep_id for deps in dep_map.values() for dep_id in deps})
     ref_map = resolve_ticket_refs(session, all_dep_ids)

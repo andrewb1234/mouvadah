@@ -618,6 +618,12 @@ def test_read_only_project_key_filters_lists_and_denies_writes(
     assert listed.status_code == 200
     assert [project["id"] for project in listed.json()] == [allowed.id]
     assert denied_read.status_code == 404
+    for suffix in ("control-room", "knowledge?outline=true&include_stale=true"):
+        for project, expected_status in ((allowed, 200), (denied, 404)):
+            response = enforce_auth_client.get(
+                f"/api/v1/projects/{project.id}/{suffix}", headers=headers
+            )
+            assert response.status_code == expected_status, suffix
     assert denied_write.status_code == 403
     assert "required scope: write" in denied_write.json()["detail"]
 

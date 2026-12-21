@@ -1,5 +1,12 @@
 import { useWorkspace } from "@/context/WorkspaceContext";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -25,7 +32,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ResizableSplit } from "@/components/ui/resizable-split";
-import { ScrollArea } from "@/components/ui/scroll-area";
+import { useLiveEvent } from "@/hooks/useSSE";
 import {
   Select,
   SelectContent,
@@ -35,13 +42,15 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { Surface } from "@/components/ui/surface";
-import { TechnicalLabel } from "@/components/ui/technical-label";
+
 import { useAsync } from "@/hooks/useAsync";
 import {
+  ApiError,
   createKnowledgeNode,
   deleteKnowledgeNode,
   getContextTrail,
-  listKnowledgeNodesAll,
+  getKnowledgeNode,
+  listKnowledgeOutline,
   listProposalsForNode,
   reviewProposal,
   updateKnowledgeNode,
@@ -52,34 +61,30 @@ import type {
   KnowledgeNode,
   KnowledgeNodeStatus,
   KnowledgeNodeType,
-  KnowledgeProposal,
-  SSEPayload,
 } from "@/types";
 import { KNOWLEDGE_NODE_TYPE_LABELS, KNOWLEDGE_NODE_TYPES } from "@/types";
 
 interface Props {
   projectId: number;
-  lastEvent: SSEPayload | null;
 }
 
-/**
- * Renders the per-project knowledge tree: a collapsible left column of
- * nodes plus a right-hand editor for the selection. Listens to SSE events
- * so agent-side mutations reconcile live. Styled with a type-coded left
- * border (navy / mustard / emerald / sky) to keep the four node types
- * scannable without fighting the existing palette.
- */
-export function KnowledgePanel({ projectId, lastEvent }: Props) {
-  const { project } = useWorkspace();
-  const nodes = useAsync<KnowledgeNode[]>(
-    () => listKnowledgeNodesAll(projectId),
+type OutlineNode = Omit<KnowledgeNode, "content" | "source_refs">;
+type CreationTarget = OutlineNode | "root" | null;
+
+export function KnowledgePanel({ projectId }: Props) {
+  const { project, knowledgeDraft: editorDirty } = useWorkspace();
+  const nodes = useAsync<OutlineNode[]>(
+    () => listKnowledgeOutline(projectId),
     [projectId],
   );
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selected, setSelected] = useState<{
+    id: number;
+    createdAt?: string;
+  } | null>(null);
+  const selectedId = selected?.id ?? null;
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
-  const [creatingUnder, setCreatingUnder] = useState<number | null | "root">(
-    null,
-  );
+  // Keep the parent as seen when the form opened, even after a map refresh.
+  const [creatingUnder, setCreatingUnder] = useState<CreationTarget>(null);
   const [trailQuery, setTrailQuery] = useState("");
   const [trail, setTrail] = useState<ContextTrail | null>(null);
   const [trailLoading, setTrailLoading] = useState(false);
@@ -88,26 +93,34 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
   const [checkpointMessage, setCheckpointMessage] = useState<string | null>(
     null,
   );
-  const isNarrow = useNarrowKnowledgeLayout();
+  const panelRef = useRef<HTMLElement>(null);
+  const [isNarrow, setIsNarrow] = useState(window.innerWidth < 768);
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => {
+      setIsNarrow(entry.contentRect.width < 564 || window.innerWidth < 768);
+    });
+    observer.observe(panelRef.current!);
+    return () => observer.disconnect();
+  }, []);
   const [showMobileEditor, setShowMobileEditor] = useState(false);
-  const [editorDirty, setEditorDirty] = useState(false);
-  const lastSelectedNodeRef = useRef<KnowledgeNode | null>(null);
+  const setEditorDirty = useCallback(
+    (dirty: boolean) => {
+      editorDirty.current = dirty;
+    },
+    [editorDirty],
+  );
+  const selection = useRef<typeof selected>(null);
+
   const mapRef = useRef<HTMLElement | null>(null);
 
-  // SSE-driven refetch: any knowledge mutation for this project refreshes
-  // the whole panel. The endpoint is cheap (single SELECT) so we don't
-  // bother with targeted updates.
-  useEffect(() => {
-    if (!lastEvent) return;
+  useLiveEvent((event) => {
     if (
-      lastEvent.action === "SYNC_REQUIRED" ||
-      (lastEvent.entity === "knowledge_node" &&
-        lastEvent.parent_id === projectId)
+      event.action === "SYNC_REQUIRED" ||
+      (event.entity === "knowledge_node" && event.parent_id === projectId)
     ) {
       nodes.refetch();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastEvent, projectId]);
+  });
 
   // Expand roots once. Deeper branches remain scannable and user-controlled.
   useEffect(() => {
@@ -123,22 +136,8 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodes.data]);
 
-  const selectedNode = useMemo(
-    () => nodes.data?.find((n) => n.id === selectedId) ?? null,
-    [nodes.data, selectedId],
-  );
-  if (selectedNode) lastSelectedNodeRef.current = selectedNode;
-  const selectedNodeWasDeleted =
-    selectedId !== null &&
-    Boolean(nodes.data) &&
-    !selectedNode &&
-    lastSelectedNodeRef.current?.id === selectedId;
-  const editorNode =
-    selectedNode ??
-    (selectedNodeWasDeleted ? lastSelectedNodeRef.current : null);
-
   const childrenByParent = useMemo(() => {
-    const map = new Map<number | null, KnowledgeNode[]>();
+    const map = new Map<number | null, OutlineNode[]>();
     for (const node of nodes.data ?? []) {
       const bucket = map.get(node.parent_id) ?? [];
       bucket.push(node);
@@ -160,19 +159,36 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
   }
 
   const selectNode = useCallback(
-    (id: number) => {
+    (
+      id: number,
+      createdAt = nodes.data?.find((n) => n.id === id)?.created_at,
+    ) => {
       if (
-        editorDirty &&
-        id !== selectedId &&
+        selection.current?.id === id &&
+        (!createdAt || createdAt === selection.current.createdAt)
+      ) {
+        setShowMobileEditor(true);
+        return;
+      }
+      if (
+        editorDirty.current &&
         !window.confirm("Discard unsaved changes and open another node?")
       ) {
         return;
       }
-      setSelectedId(id);
-      if (isNarrow) setShowMobileEditor(true);
+      selection.current = { id, createdAt };
+      setSelected(selection.current);
+      setShowMobileEditor(true);
     },
-    [editorDirty, isNarrow, selectedId],
+    [nodes.data, editorDirty],
   );
+
+  // Results of a request started on an older selection must not steal
+  // focus from the current editor or discard text typed in the meantime.
+  function openResult(id: number, createdAt?: string) {
+    if (selection.current === selected && !editorDirty.current)
+      selectNode(id, createdAt);
+  }
 
   async function runContextTrail(nextQuery = trailQuery) {
     setTrailLoading(true);
@@ -186,7 +202,8 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
         for (const segment of result.load_order) next.add(segment.id);
         return next;
       });
-      if (result.items[0]) selectNode(result.items[0].id);
+      const first = result.items[0];
+      if (first) openResult(first.id, first.created_at);
     } catch (error) {
       setTrailError(
         error instanceof Error ? error.message : "Context trail failed.",
@@ -198,6 +215,11 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
 
   async function saveContextCheckpoint() {
     if (!trail || trail.load_order.length === 0) return;
+    const parent = trail.items[0];
+    if (!parent?.updated_at) {
+      setTrailError("Run the search again to verify the checkpoint parent.");
+      return;
+    }
     setCheckpointSaving(true);
     setTrailError(null);
     setCheckpointMessage(null);
@@ -225,10 +247,12 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
         title,
         node_type: "SUMMARY",
         content: lines.join("\n"),
-        parent_id: trail.items[0]?.id ?? null,
+        parent_id: parent.id,
+        expected_parent_created_at: parent.created_at,
+        expected_parent_updated_at: parent.updated_at,
         source_refs: sourceRefs,
       });
-      selectNode(node.id);
+      openResult(node.id, node.created_at);
       setCheckpointMessage(
         `Checkpoint #${node.id} created with ${sourceRefs.length} exact source ${
           sourceRefs.length === 1 ? "reference" : "references"
@@ -266,9 +290,6 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
           <h3 className="text-sm font-semibold tracking-tight">
             Knowledge map
           </h3>
-          <p className="text-[11px] text-muted-foreground">
-            Evidence → summary → decision
-          </p>
         </div>
         <Button
           size="sm"
@@ -281,7 +302,7 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
           Root node
         </Button>
       </header>
-      <ScrollArea className="flex-1">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div className="px-2 py-2">
           {nodes.loading && !nodes.data && (
             <div className="flex items-center gap-2 px-2 py-4 text-xs text-muted-foreground">
@@ -308,11 +329,11 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
             <div className="mb-2">
               <NewNodeForm
                 projectId={projectId}
-                parentId={null}
+                parent={null}
                 onCancel={() => setCreatingUnder(null)}
                 onCreated={(node) => {
                   setCreatingUnder(null);
-                  selectNode(node.id);
+                  openResult(node.id, node.created_at);
                   nodes.refetch();
                 }}
               />
@@ -327,48 +348,60 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
             creatingUnder={creatingUnder}
             onSelect={selectNode}
             onToggle={toggleExpanded}
-            onStartCreate={(id) => {
-              setCreatingUnder(id);
-              setExpanded((prev) => new Set(prev).add(id));
+            onStartCreate={(parent) => {
+              setCreatingUnder(parent);
+              setExpanded((prev) => new Set(prev).add(parent.id));
             }}
             onCancelCreate={() => setCreatingUnder(null)}
             onCreated={(node) => {
               setCreatingUnder(null);
-              selectNode(node.id);
+              openResult(node.id, node.created_at);
               nodes.refetch();
             }}
             projectId={projectId}
           />
         </div>
-      </ScrollArea>
+      </div>
     </aside>
   );
 
   const editor = (
     <section
-      className="flex h-full w-full flex-1 flex-col overflow-hidden"
+      className="flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden"
       aria-label="Knowledge node review"
     >
-      {editorNode ? (
-        <NodeEditor
-          key={editorNode.id}
-          node={editorNode}
-          remoteDeleted={selectedNodeWasDeleted}
-          allNodes={nodes.data ?? []}
-          lastEvent={lastEvent}
-          onSaved={() => nodes.refetch()}
+      {selectedId !== null ? (
+        <SelectedNode
+          key={`${projectId}:${selectedId}:${selected?.createdAt}`}
+          createdAt={selected?.createdAt}
+          id={selectedId}
+          projectId={projectId}
+          outline={nodes.data}
+          onRefresh={nodes.refetch}
           onSelectNode={selectNode}
           onDirtyChange={setEditorDirty}
           onDeleted={() => {
-            setSelectedId(null);
+            selection.current = null;
+            setSelected(null);
+            setShowMobileEditor(false);
             setEditorDirty(false);
-            lastSelectedNodeRef.current = null;
-            nodes.refetch();
           }}
         />
       ) : (
         <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-          Select a node on the left to review or edit.
+          <div className="max-w-xs p-5 text-center">
+            <MapIcon
+              className="mx-auto mb-4 h-8 w-8 text-brand-brass"
+              aria-hidden
+            />
+            <p className="text-base font-semibold text-foreground">
+              Explore the map
+            </p>
+            <p className="mt-2 leading-relaxed">
+              Select a node to read its content, check sources and review
+              proposals.
+            </p>
+          </div>
         </div>
       )}
     </section>
@@ -377,94 +410,89 @@ export function KnowledgePanel({ projectId, lastEvent }: Props) {
   return (
     <section
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
+      ref={panelRef}
       aria-labelledby="knowledge-workbench-title"
     >
-      <header className="shrink-0 border-b border-border bg-card/30 px-4 py-4 sm:px-6">
-        <TechnicalLabel>Provenance and review</TechnicalLabel>
-        <div className="mt-2 flex flex-col justify-between gap-3 lg:flex-row lg:items-end">
-          <div>
+      <div
+        className={cn(
+          "shrink-0 max-h-[40dvh] overflow-y-auto border-b border-border",
+          isNarrow && showMobileEditor && "hidden",
+        )}
+      >
+        <header className="px-4 pt-4 sm:px-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2
               id="knowledge-workbench-title"
               className="text-xl font-semibold tracking-tight sm:text-2xl"
             >
               Knowledge workbench
             </h2>
-            <p className="mt-1 max-w-3xl text-sm leading-relaxed text-muted-foreground">
-              Trace durable decisions back to evidence, review proposed changes,
-              and load only the context an agent needs.
-            </p>
-          </div>
-          <div
-            className="flex flex-wrap gap-2"
-            aria-label="Knowledge status summary"
-          >
-            <KnowledgeStatusBadge
-              status="CURRENT"
-              count={knowledgeCounts.current}
-            />
-            <KnowledgeStatusBadge
-              status="STALE"
-              count={knowledgeCounts.stale}
-            />
-            <KnowledgeStatusBadge
-              status="ARCHIVED"
-              count={knowledgeCounts.archived}
-            />
-          </div>
-        </div>
-      </header>
-      <ContextTrailPanel
-        query={trailQuery}
-        trail={trail}
-        loading={trailLoading}
-        error={trailError}
-        checkpointSaving={checkpointSaving}
-        checkpointMessage={checkpointMessage}
-        onQueryChange={setTrailQuery}
-        onRun={runContextTrail}
-        onSelectNode={selectNode}
-        onSaveCheckpoint={saveContextCheckpoint}
-      />
-      <div className="min-h-0 flex-1">
-        {isNarrow ? (
-          <div className="h-full min-h-0">
-            <div className={cn("h-full", showMobileEditor && "hidden")}>
-              {tree}
-            </div>
             <div
-              className={cn(
-                "h-full min-h-0 flex-col",
-                showMobileEditor ? "flex" : "hidden",
-              )}
+              className="flex flex-wrap gap-2"
+              aria-label="Knowledge status summary"
             >
-              <div className="shrink-0 border-b border-border bg-surface-subtle px-3 py-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setShowMobileEditor(false);
-                    requestAnimationFrame(() => mapRef.current?.focus());
-                  }}
-                >
-                  <ArrowLeft className="h-4 w-4" aria-hidden />
-                  Back to knowledge map
-                </Button>
-              </div>
-              <div className="min-h-0 flex-1">{editor}</div>
+              <KnowledgeStatusBadge
+                status="CURRENT"
+                count={knowledgeCounts.current}
+              />
+              <KnowledgeStatusBadge
+                status="STALE"
+                count={knowledgeCounts.stale}
+              />
+              <KnowledgeStatusBadge
+                status="ARCHIVED"
+                count={knowledgeCounts.archived}
+              />
             </div>
           </div>
-        ) : (
-          <ResizableSplit
-            direction="horizontal"
-            defaultSize={320}
-            minSize={240}
-            maxSize={640}
-            storageKey="taskable.knowledge.treeWidth"
-            separatorLabel="Resize knowledge map"
-            first={tree}
-            second={editor}
-          />
-        )}
+        </header>
+        <ContextTrailPanel
+          query={trailQuery}
+          trail={trail}
+          loading={trailLoading}
+          error={trailError}
+          checkpointSaving={checkpointSaving}
+          checkpointMessage={checkpointMessage}
+          onQueryChange={setTrailQuery}
+          onRun={runContextTrail}
+          onSelectNode={selectNode}
+          onSaveCheckpoint={saveContextCheckpoint}
+        />
+      </div>
+      <div className="min-h-0 flex-1">
+        <ResizableSplit
+          singlePane={
+            isNarrow ? (showMobileEditor ? "second" : "first") : undefined
+          }
+          direction="horizontal"
+          defaultSize={320}
+          minSize={240}
+          minSecondSize={320}
+          maxSize={640}
+          storageKey="taskable.knowledge.treeWidth"
+          separatorLabel="Resize knowledge map"
+          first={tree}
+          second={
+            <div className="flex h-full min-w-0 flex-1 flex-col">
+              {isNarrow && (
+                <div className="shrink-0 border-b border-border bg-surface-subtle px-3 py-2">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setShowMobileEditor(false);
+                      requestAnimationFrame(() => mapRef.current?.focus());
+                    }}
+                  >
+                    <ArrowLeft className="h-4 w-4" aria-hidden />
+                    Back to knowledge map
+                  </Button>
+                </div>
+              )}
+              {editor}
+            </div>
+          }
+        />
       </div>
     </section>
   );
@@ -479,7 +507,7 @@ interface ContextTrailPanelProps {
   checkpointMessage: string | null;
   onQueryChange: (query: string) => void;
   onRun: (query?: string) => void;
-  onSelectNode: (id: number) => void;
+  onSelectNode: (id: number, createdAt?: string) => void;
   onSaveCheckpoint: () => void;
 }
 
@@ -498,26 +526,16 @@ function ContextTrailPanel({
   const { project } = useWorkspace();
   const hasTrail = trail !== null;
   return (
-    <section className="border-b border-border bg-card/20 px-4 py-3">
-      <div className="mb-2">
-        <h3 className="text-sm font-semibold">Intent-scoped context trail</h3>
-        <p className="text-xs text-muted-foreground">
-          Describe the work. Mouvadah returns a recommended load order and why
-          each branch matched.
-        </p>
-      </div>
+    <section className="px-4 py-3 sm:px-6">
       <form
-        className="flex flex-col gap-2 sm:flex-row sm:items-end"
+        className="flex flex-wrap items-center gap-2"
         onSubmit={(event) => {
           event.preventDefault();
           onRun();
         }}
       >
-        <div className="min-w-0 flex-1">
-          <label
-            htmlFor="knowledge-context-intent"
-            className="mb-1 block text-xs font-medium"
-          >
+        <div className="min-w-0 flex-[1_1_16rem]">
+          <label htmlFor="knowledge-context-intent" className="sr-only">
             What context are you trying to load?
           </label>
           <div className="flex items-center gap-2">
@@ -526,35 +544,43 @@ function ContextTrailPanel({
               id="knowledge-context-intent"
               value={query}
               onChange={(event) => onQueryChange(event.target.value)}
-              placeholder="Find context trail, e.g. battle component"
-              className="h-8 text-xs"
+              placeholder="Find context for a task…"
+              className="h-9 min-w-0 text-sm"
             />
           </div>
         </div>
-        <div className="flex gap-2">
-          <Button type="submit" size="sm" disabled={loading}>
+        <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+          <Button
+            type="submit"
+            size="sm"
+            disabled={loading}
+            className="max-sm:flex-1"
+          >
             <Search className="mr-1 h-3.5 w-3.5" />
             {loading ? "Finding…" : "Find trail"}
           </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={
-              !project?.can_edit ||
-              checkpointSaving ||
-              !trail ||
-              trail.load_order.length === 0
-            }
-            onClick={onSaveCheckpoint}
-          >
-            {checkpointSaving ? (
-              <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Flag className="mr-1 h-3.5 w-3.5" />
-            )}
-            Save checkpoint
-          </Button>
+          {hasTrail && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="max-sm:flex-1"
+              disabled={
+                !project?.can_edit ||
+                checkpointSaving ||
+                !trail ||
+                trail.load_order.length === 0
+              }
+              onClick={onSaveCheckpoint}
+            >
+              {checkpointSaving ? (
+                <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Flag className="mr-1 h-3.5 w-3.5" />
+              )}
+              Save checkpoint
+            </Button>
+          )}
         </div>
       </form>
 
@@ -585,7 +611,7 @@ function ContextTrailPanel({
                   <button
                     key={segment.id}
                     type="button"
-                    onClick={() => onSelectNode(segment.id)}
+                    onClick={() => onSelectNode(segment.id, segment.created_at)}
                     className="inline-flex max-w-[240px] items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-1 text-[11px] hover:border-primary/50 hover:bg-accent/60"
                     title={segment.title}
                   >
@@ -612,7 +638,7 @@ function ContextTrailPanel({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => onSelectNode(item.id)}
+                  onClick={() => onSelectNode(item.id, item.created_at)}
                   className="rounded-md border border-border/60 bg-background/50 px-2 py-1.5 text-left text-xs hover:border-primary/50 hover:bg-accent/50"
                 >
                   <div className="flex min-w-0 items-center gap-1.5">
@@ -655,20 +681,21 @@ function ContextTrailPanel({
 interface TreeBranchProps {
   parentId: number | null;
   depth: number;
-  childrenByParent: Map<number | null, KnowledgeNode[]>;
+  childrenByParent: Map<number | null, OutlineNode[]>;
   selectedId: number | null;
   expanded: Set<number>;
-  creatingUnder: number | null | "root";
+  creatingUnder: CreationTarget;
   projectId: number;
   onSelect: (id: number) => void;
   onToggle: (id: number) => void;
-  onStartCreate: (parentId: number) => void;
+  onStartCreate: (parent: OutlineNode) => void;
   onCancelCreate: () => void;
   onCreated: (node: KnowledgeNode) => void;
 }
 
 function TreeBranch(props: TreeBranchProps) {
   const { project } = useWorkspace();
+  const parent = props.creatingUnder === "root" ? null : props.creatingUnder;
   const siblings = props.childrenByParent.get(props.parentId) ?? [];
   return (
     <ul
@@ -684,8 +711,8 @@ function TreeBranch(props: TreeBranchProps) {
           <li key={node.id}>
             <div
               className={cn(
-                "group flex min-h-9 items-center gap-1 rounded-md border-l-2 py-1 pl-1.5 pr-1 text-xs transition-colors",
-                TYPE_BORDER[node.node_type],
+                "group flex items-start gap-1 rounded-lg py-2 pl-1 pr-1 text-xs transition-colors",
+
                 isSelected
                   ? "bg-accent text-accent-foreground"
                   : "hover:bg-accent/40",
@@ -715,46 +742,47 @@ function TreeBranch(props: TreeBranchProps) {
                 onClick={() => props.onSelect(node.id)}
                 aria-current={isSelected ? "true" : undefined}
               >
-                <span className="flex min-w-0 items-center gap-1.5">
+                <span className="block py-1 text-[13px] font-medium leading-snug [overflow-wrap:anywhere]">
+                  {node.title}
+                </span>
+                <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
                   <TypeBadge type={node.node_type} />
                   <KnowledgeStatusBadge status={node.status} compact />
-                  <span className="truncate font-medium" title={node.title}>
-                    {node.title}
-                  </span>
-                </span>
-                <span className="mt-0.5 flex items-center gap-1.5 text-[10px] text-muted-foreground">
                   {node.created_by === "AGENT" ? (
                     <Bot className="h-3 w-3" aria-hidden />
                   ) : (
                     <UserRound className="h-3 w-3" aria-hidden />
                   )}
                   <span>{node.created_by === "AGENT" ? "Agent" : "Human"}</span>
-                  <span aria-hidden>·</span>
-                  <span>
-                    {children.length}{" "}
-                    {children.length === 1 ? "child" : "children"}
-                  </span>
+                  {hasChildren && (
+                    <span>
+                      {children.length}{" "}
+                      {children.length === 1 ? "child" : "children"}
+                    </span>
+                  )}
                 </span>
               </button>
               <button
                 type="button"
                 className="h-7 w-7 shrink-0 rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                 aria-label={`Add child under ${node.title}`}
-                disabled={!project?.can_edit}
-                onClick={() => props.onStartCreate(node.id)}
+                disabled={
+                  !project?.can_edit || (parent?.id === node.id && isExpanded)
+                }
+                onClick={() => props.onStartCreate(node)}
               >
                 <Plus className="mx-auto h-3 w-3" />
               </button>
             </div>
             {isExpanded && (
               <>
-                {props.creatingUnder === node.id && (
+                {parent?.id === node.id && (
                   <div
                     style={{ marginLeft: `${(props.depth + 1) * 10 + 6}px` }}
                   >
                     <NewNodeForm
                       projectId={props.projectId}
-                      parentId={node.id}
+                      parent={parent}
                       onCancel={props.onCancelCreate}
                       onCreated={props.onCreated}
                     />
@@ -778,14 +806,14 @@ function TreeBranch(props: TreeBranchProps) {
 
 interface NewNodeFormProps {
   projectId: number;
-  parentId: number | null;
+  parent: OutlineNode | null;
   onCancel: () => void;
   onCreated: (node: KnowledgeNode) => void;
 }
 
 function NewNodeForm({
   projectId,
-  parentId,
+  parent,
   onCancel,
   onCreated,
 }: NewNodeFormProps) {
@@ -804,7 +832,9 @@ function NewNodeForm({
         title: title.trim(),
         node_type: type,
         content: "",
-        parent_id: parentId,
+        parent_id: parent?.id ?? null,
+        expected_parent_created_at: parent?.created_at,
+        expected_parent_updated_at: parent?.updated_at,
       });
       onCreated(node);
     } catch (cause) {
@@ -820,9 +850,9 @@ function NewNodeForm({
     <form
       onSubmit={submit}
       aria-label={
-        parentId === null
+        parent === null
           ? "Create root knowledge node"
-          : `Create child knowledge node under #${parentId}`
+          : `Create child knowledge node under #${parent.id}`
       }
       className="my-1 space-y-2 rounded-md border border-border bg-popover p-2 text-xs"
     >
@@ -871,11 +901,170 @@ function NewNodeForm({
   );
 }
 
+interface SelectionProps {
+  createdAt?: string;
+  id: number;
+  projectId: number;
+  outline?: OutlineNode[];
+  onRefresh: () => void;
+  onDeleted: () => void;
+  onSelectNode: (id: number, createdAt?: string) => void;
+  onDirtyChange: (dirty: boolean) => void;
+}
+
+// Key this component by selection. A completed mutation on the previous
+// node can still refresh the map, but cannot supersede this node's read.
+class ReplacedNodeError extends Error {}
+
+function SelectedNode({
+  createdAt,
+  id,
+  projectId,
+  outline,
+  onRefresh,
+  onDeleted,
+  onSelectNode,
+  onDirtyChange,
+}: SelectionProps) {
+  const { revalidateAccess } = useWorkspace();
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  // SQLite can reuse a deleted integer ID. Bind to the original creation
+  // time until the user explicitly selects the replacement in the map.
+  const identity = useRef(createdAt);
+  const detail = useAsync(
+    async () => {
+      const node = await getKnowledgeNode(projectId, id);
+      if (identity.current && node.created_at !== identity.current)
+        throw new ReplacedNodeError();
+      return node;
+    },
+    [projectId, id],
+    { retainOnError: true },
+  );
+  useLayoutEffect(() => {
+    if (detail.data) identity.current ??= detail.data.created_at;
+  }, [detail.data]);
+  const [removed, setDeleted] = useState(false);
+  const entry = outline?.find((node) => node.id === id);
+  // Creation can finish before the map drops the previous owner of an ID.
+  // Only a map that has shown *this identity* can report its disappearance.
+  const expectedCreation = createdAt ?? detail.data?.created_at;
+  const matches = entry != null && entry.created_at === expectedCreation;
+  const seenInMap = useRef(false);
+  const missing =
+    detail.error instanceof ReplacedNodeError ||
+    (detail.error instanceof ApiError && detail.error.status === 404);
+  const deleted = removed || missing;
+  useEffect(() => {
+    if (matches) seenInMap.current = true;
+    if (missing || (outline && seenInMap.current && !matches)) setDeleted(true);
+  }, [outline, matches, missing]);
+
+  useLiveEvent((event) => {
+    if (deleted) return;
+    if (
+      event.action === "SYNC_REQUIRED" ||
+      (event.entity === "knowledge_node" &&
+        event.parent_id === projectId &&
+        event.entity_id === id)
+    ) {
+      // A delete notification has no creation timestamp. It may refer to
+      // a previous row, so verify it just like an update before disabling edits.
+      detail.refetch();
+    }
+  });
+
+  // A refresh may have missed an event (for example during reconnect).
+  // Never allow writes if the outline advertises a newer revision.
+  const behind = !!(
+    matches &&
+    detail.data &&
+    entry.updated_at > detail.data.updated_at
+  );
+  const retriedVersion = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (
+      behind &&
+      !deleted &&
+      !detail.loading &&
+      !detail.error &&
+      entry &&
+      retriedVersion.current !== entry.updated_at
+    ) {
+      retriedVersion.current = entry.updated_at;
+      detail.refetch();
+    }
+  }, [behind, deleted, entry, detail.loading, detail.error, detail.refetch]);
+
+  const unavailable =
+    detail.error instanceof ApiError &&
+    [401, 403, 404].includes(detail.error.status);
+  useEffect(() => {
+    if (unavailable) void revalidateAccess();
+  }, [unavailable, revalidateAccess]);
+
+  function refresh() {
+    onRefresh();
+    if (mounted.current && !deleted) detail.refetch();
+  }
+
+  return (
+    <>
+      {(detail.error || (behind && !detail.loading)) && !deleted && (
+        <div role="alert" className="p-4 text-sm text-destructive">
+          Could not load this node.{" "}
+          <button className="underline" onClick={refresh}>
+            Retry
+          </button>
+        </div>
+      )}
+      {detail.data ? (
+        <NodeEditor
+          node={detail.data}
+          remoteDeleted={deleted}
+          refreshing={behind || detail.loading || !!detail.error}
+          allNodes={outline ?? []}
+          onSaved={refresh}
+          onSelectNode={(next) => {
+            if (mounted.current) onSelectNode(next);
+          }}
+          onCorrectionCreated={(next) => {
+            if (!mounted.current) return;
+            onDirtyChange(false);
+            onSelectNode(next.id, next.created_at);
+          }}
+          onDirtyChange={onDirtyChange}
+          onDeleted={() => {
+            onRefresh();
+            if (mounted.current) onDeleted();
+          }}
+        />
+      ) : (
+        <p role="status" className="p-4 text-sm text-muted-foreground">
+          {deleted
+            ? "This node was deleted remotely"
+            : detail.loading
+              ? "Loading node…"
+              : null}
+        </p>
+      )}
+    </>
+  );
+}
+
 interface NodeEditorProps {
+  onCorrectionCreated: (created: KnowledgeNode) => void;
   node: KnowledgeNode;
   remoteDeleted: boolean;
-  allNodes: KnowledgeNode[];
-  lastEvent: SSEPayload | null;
+  refreshing: boolean;
+  allNodes: OutlineNode[];
+
   onSaved: () => void;
   onDeleted: () => void;
   onSelectNode: (id: number) => void;
@@ -883,10 +1072,12 @@ interface NodeEditorProps {
 }
 
 function NodeEditor({
+  onCorrectionCreated,
   node,
   remoteDeleted,
+  refreshing,
   allNodes,
-  lastEvent,
+
   onSaved,
   onDeleted,
   onSelectNode,
@@ -900,6 +1091,7 @@ function NodeEditor({
     node.source_refs.join("\n"),
   );
   const [saving, setSaving] = useState(false);
+  const [changingStatus, setChangingStatus] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [correctionText, setCorrectionText] = useState("");
   const [correctionSaving, setCorrectionSaving] = useState(false);
@@ -912,7 +1104,7 @@ function NodeEditor({
   // node. Re-derives on every render so SSE-driven title edits elsewhere
   // propagate immediately.
   const nodeById = useMemo(() => {
-    const map = new Map<number, KnowledgeNode>();
+    const map = new Map<number, OutlineNode>();
     for (const n of allNodes) map.set(n.id, n);
     return map;
   }, [allNodes]);
@@ -951,14 +1143,34 @@ function NodeEditor({
     content !== baseline.content ||
     sourceRefsText !== baseline.sourceRefsText;
 
+  const hasDraft = dirty || !!correctionText;
   useEffect(() => {
-    onDirtyChange(dirty);
+    if (!hasDraft) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasDraft]);
+  const dirtyRef = useRef(dirty);
+  useLayoutEffect(() => {
+    dirtyRef.current = dirty;
+    onDirtyChange(hasDraft);
     return () => onDirtyChange(false);
-  }, [dirty, onDirtyChange]);
+  }, [dirty, hasDraft, onDirtyChange]);
 
   useEffect(() => {
-    if (node.updated_at === baseline.updatedAt) return;
-    if (dirty) {
+    // API timestamps are UTC ISO strings. An old read (or our own
+    // in-flight save event) must never roll back a newer baseline.
+    if (
+      saving ||
+      changingStatus ||
+      remoteDeleted ||
+      node.updated_at <= baseline.updatedAt
+    )
+      return;
+    if (hasDraft) {
       setRemoteUpdate(node);
       return;
     }
@@ -970,34 +1182,91 @@ function NodeEditor({
       setBaseline,
     });
     setRemoteUpdate(null);
-  }, [baseline.updatedAt, dirty, node]);
+  }, [
+    baseline.updatedAt,
+    hasDraft,
+    node,
+    saving,
+    changingStatus,
+    remoteDeleted,
+  ]);
+
+  const writesBlocked =
+    !project?.can_edit ||
+    refreshing ||
+    saving ||
+    deleting ||
+    correctionSaving ||
+    changingStatus ||
+    remoteDeleted ||
+    !!remoteUpdate ||
+    node.updated_at > baseline.updatedAt;
+
+  function writeFailed(cause: unknown) {
+    if (cause instanceof ApiError && [403, 404, 409].includes(cause.status)) {
+      onSaved();
+    }
+    setError(cause instanceof Error ? cause.message : "Node update failed.");
+  }
 
   async function save() {
+    if (writesBlocked || !dirty) return;
     setSaving(true);
     setError(null);
     try {
-      const updated = await updateKnowledgeNode(node.id, {
-        title: title.trim() || baseline.title,
-        node_type: type,
-        content,
-        source_refs: sourceRefsText
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean),
-      });
-      applyKnowledgeDraft(updated, {
-        setTitle,
-        setType,
-        setContent,
-        setSourceRefsText,
-        setBaseline,
-      });
+      const updated = await updateKnowledgeNode(
+        node.project_id,
+        node.id,
+        baseline.updatedAt,
+        {
+          title: title.trim() || baseline.title,
+          node_type: type,
+          content,
+          source_refs: sourceRefsText
+            .split("\n")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
+      );
+      // Normalize the submitted values only where the user has not
+      // continued typing. Revert should always recover the committed edit.
+      const committed = knowledgeDraft(updated);
+      setBaseline(committed);
+      setTitle((current) => (current === title ? committed.title : current));
+      setType((current) => (current === type ? committed.type : current));
+      setContent((current) =>
+        current === content ? committed.content : current,
+      );
+      setSourceRefsText((current) =>
+        current === sourceRefsText ? committed.sourceRefsText : current,
+      );
       setRemoteUpdate(null);
       onSaved();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Node save failed.");
+      writeFailed(cause);
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function changeStatus(status: KnowledgeNodeStatus) {
+    if (writesBlocked) return;
+    setChangingStatus(true);
+    setError(null);
+    try {
+      const updated = await updateKnowledgeNode(
+        node.project_id,
+        node.id,
+        baseline.updatedAt,
+        { status },
+      );
+      // This edit changes metadata only. Keep the user's in-progress text.
+      setBaseline(knowledgeDraft(updated));
+      onSaved();
+    } catch (cause) {
+      writeFailed(cause);
+    } finally {
+      setChangingStatus(false);
     }
   }
 
@@ -1006,12 +1275,10 @@ function NodeEditor({
     setDeleting(true);
     setError(null);
     try {
-      await deleteKnowledgeNode(node.id);
+      await deleteKnowledgeNode(node.project_id, node.id, baseline.updatedAt);
       onDeleted();
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Node deletion failed.",
-      );
+      writeFailed(cause);
     } finally {
       setDeleting(false);
     }
@@ -1027,6 +1294,8 @@ function NodeEditor({
         title: `Correction request: ${node.title}`,
         node_type: "SUMMARY",
         parent_id: node.id,
+        expected_parent_created_at: node.created_at,
+        expected_parent_updated_at: baseline.updatedAt,
         source_refs: [`node:${node.id}`],
         content: [
           "# Human correction request",
@@ -1041,32 +1310,47 @@ function NodeEditor({
       });
       setCorrectionText("");
       onSaved();
-      onSelectNode(created.id);
+      if (!dirtyRef.current) onCorrectionCreated(created);
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Correction request failed.",
-      );
+      writeFailed(cause);
     } finally {
       setCorrectionSaving(false);
     }
   }
 
   return (
-    <div className="flex flex-1 flex-col overflow-hidden">
-      <header className="flex flex-col gap-3 border-b border-border bg-card/30 px-4 py-3 sm:px-6 lg:flex-row lg:items-start lg:justify-between">
+    <div
+      className="min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-wrap:anywhere] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-brass"
+      role="region"
+      aria-label="Node editor"
+      tabIndex={0}
+    >
+      <header className="flex flex-col gap-3 border-b border-border bg-card/30 px-4 py-3 sm:px-5">
         <div className="min-w-0 flex-1 space-y-2">
-          <div className="grid gap-2 sm:grid-cols-[auto_minmax(0,1fr)_7rem] sm:items-center">
-            <TypeBadge type={type} />
+          <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-[minmax(0,1fr)_6rem]">
             <label className="sr-only" htmlFor={`knowledge-title-${node.id}`}>
               Node title
             </label>
-            <Input
-              readOnly={!project?.can_edit}
-              id={`knowledge-title-${node.id}`}
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              className="h-8 flex-1 text-sm font-semibold"
-            />
+            {/* Size from a wrapping copy so resizing never resets the caret or draft. */}
+            <div className="relative min-w-0 text-sm font-semibold leading-5">
+              <div
+                aria-hidden="true"
+                data-title={title}
+                className="invisible min-h-11 whitespace-pre-wrap break-words border px-3 py-1.5 after:content-[attr(data-title)] sm:min-h-8"
+              />
+              <Textarea
+                readOnly={!project?.can_edit}
+                id={`knowledge-title-${node.id}`}
+                value={title}
+                rows={1}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing)
+                    event.preventDefault();
+                }}
+                onChange={(e) => setTitle(e.target.value.replace(/[\r\n]+/g, " "))}
+                className="absolute inset-0 h-full min-h-0 resize-none break-words py-1.5 font-semibold leading-5"
+              />
+            </div>
             <Select
               disabled={!project?.can_edit}
               value={type}
@@ -1087,7 +1371,7 @@ function NodeEditor({
               </SelectContent>
             </Select>
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span className="uppercase tracking-wide">#{node.id}</span>
             <span>·</span>
             <Badge
@@ -1101,61 +1385,37 @@ function NodeEditor({
             </Badge>
             <span>·</span>
             <span>updated {formatWhen(node.updated_at)}</span>
-            <span>·</span>
-            <Select
-              disabled={!project?.can_edit}
-              value={node.status ?? "CURRENT"}
-              onValueChange={(v) => {
-                setError(null);
-                void updateKnowledgeNode(node.id, {
-                  status: v as KnowledgeNodeStatus,
-                })
-                  .then(onSaved)
-                  .catch((cause: unknown) =>
-                    setError(
-                      cause instanceof Error
-                        ? cause.message
-                        : "Status update failed.",
-                    ),
-                  );
-              }}
-            >
-              <SelectTrigger
-                className="h-7 w-28 px-2 text-[10px]"
-                aria-label="Knowledge status"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="CURRENT">Current</SelectItem>
-                <SelectItem value="STALE">Stale</SelectItem>
-                <SelectItem value="ARCHIVED">Archived</SelectItem>
-              </SelectContent>
-            </Select>
           </div>
         </div>
-        <div className="flex items-center justify-end gap-1">
+        <div className="flex flex-wrap items-center justify-end gap-1">
+          <Select
+            disabled={writesBlocked}
+            value={node.status ?? "CURRENT"}
+            onValueChange={(v) => void changeStatus(v as KnowledgeNodeStatus)}
+          >
+            <SelectTrigger
+              className="mr-auto h-8 w-28 px-2 text-xs"
+              aria-label="Knowledge status"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="CURRENT">Current</SelectItem>
+              <SelectItem value="STALE">Stale</SelectItem>
+              <SelectItem value="ARCHIVED">Archived</SelectItem>
+            </SelectContent>
+          </Select>
           <Button
             variant="ghost"
             size="sm"
             onClick={remove}
-            disabled={!project?.can_edit || deleting || remoteDeleted}
-            className="text-destructive"
+            disabled={writesBlocked}
+            className="px-2 text-muted-foreground hover:text-destructive"
           >
             <Trash2 className="mr-1 h-3.5 w-3.5" />
             Delete
           </Button>
-          <Button
-            size="sm"
-            onClick={save}
-            disabled={
-              !project?.can_edit ||
-              !dirty ||
-              saving ||
-              Boolean(remoteUpdate) ||
-              remoteDeleted
-            }
-          >
+          <Button size="sm" onClick={save} disabled={writesBlocked || !dirty}>
             <Save className="mr-1 h-3.5 w-3.5" />
             {saving ? "Saving…" : "Save"}
           </Button>
@@ -1182,7 +1442,7 @@ function NodeEditor({
                   : "Your local draft is preserved. Review the remote version before choosing what replaces it."}
               </p>
             </div>
-            {remoteUpdate && (
+            {remoteUpdate && !remoteDeleted && !refreshing && (
               <div className="flex flex-wrap gap-2">
                 <Button
                   size="sm"
@@ -1196,19 +1456,23 @@ function NodeEditor({
                       setBaseline,
                     });
                     setRemoteUpdate(null);
+                    setError(null);
                   }}
                 >
                   Load remote version
                 </Button>
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setBaseline(knowledgeDraft(remoteUpdate));
-                    setRemoteUpdate(null);
-                  }}
-                >
-                  Keep draft and overwrite
-                </Button>
+                {dirty && (
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setBaseline(knowledgeDraft(remoteUpdate));
+                      setRemoteUpdate(null);
+                      setError(null);
+                    }}
+                  >
+                    Keep draft and overwrite
+                  </Button>
+                )}
               </div>
             )}
           </div>
@@ -1222,12 +1486,40 @@ function NodeEditor({
           {error}
         </p>
       )}
-      <div className="flex flex-1 flex-col gap-4 overflow-auto px-4 py-4 sm:px-6">
-        <ProposalsSection
-          nodeId={node.id}
-          lastEvent={lastEvent}
-          onAccepted={onSaved}
-        />
+      <div className="space-y-5 p-4 sm:p-5">
+        <section
+          className="flex flex-1 flex-col"
+          aria-labelledby={`content-${node.id}`}
+        >
+          <h3
+            id={`content-${node.id}`}
+            className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground"
+          >
+            Content
+          </h3>
+          <label className="sr-only" htmlFor={`knowledge-content-${node.id}`}>
+            Node content
+          </label>
+          <Textarea
+            readOnly={!project?.can_edit}
+            id={`knowledge-content-${node.id}`}
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+            className={cn(
+              "min-h-56 w-full resize-y text-sm leading-relaxed [field-sizing:content]",
+              type === "RAW" && "font-mono text-[13px]",
+            )}
+            placeholder={CONTENT_PLACEHOLDERS[type]}
+          />
+        </section>
+        {!remoteDeleted && (
+          <ProposalsSection
+            node={node}
+            revision={baseline.updatedAt}
+            writesBlocked={writesBlocked}
+            onRefresh={onSaved}
+          />
+        )}
         <section aria-labelledby={`provenance-${node.id}`}>
           <h3
             id={`provenance-${node.id}`}
@@ -1324,31 +1616,7 @@ function NodeEditor({
             entries resolve to current titles; missing nodes remain explicit.
           </p>
         </section>
-        <section
-          className="flex flex-1 flex-col"
-          aria-labelledby={`content-${node.id}`}
-        >
-          <h3
-            id={`content-${node.id}`}
-            className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground"
-          >
-            Content
-          </h3>
-          <label className="sr-only" htmlFor={`knowledge-content-${node.id}`}>
-            Node content
-          </label>
-          <Textarea
-            readOnly={!project?.can_edit}
-            id={`knowledge-content-${node.id}`}
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-            className={cn(
-              "min-h-[300px] flex-1 text-sm leading-relaxed",
-              type === "RAW" && "font-mono text-xs",
-            )}
-            placeholder={CONTENT_PLACEHOLDERS[type]}
-          />
-        </section>
+
         <section
           className="rounded-md border border-border bg-muted/20 p-3"
           aria-labelledby={`correction-${node.id}`}
@@ -1367,7 +1635,7 @@ function NodeEditor({
               Correction details
             </label>
             <Textarea
-              readOnly={!project?.can_edit}
+              readOnly={!project?.can_edit || correctionSaving}
               id={`correction-text-${node.id}`}
               value={correctionText}
               onChange={(e) => setCorrectionText(e.target.value)}
@@ -1382,7 +1650,7 @@ function NodeEditor({
               className="self-start"
               onClick={requestCorrection}
               disabled={
-                !project?.can_edit || !correctionText.trim() || correctionSaving
+                writesBlocked || !correctionText.trim() || correctionSaving
               }
             >
               {correctionSaving ? "Saving…" : "Request update"}
@@ -1391,7 +1659,7 @@ function NodeEditor({
         </section>
       </div>
       {dirty && (
-        <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-border bg-surface-subtle px-4 py-2 text-xs sm:px-6">
+        <footer className="sticky bottom-0 flex flex-wrap items-center justify-end gap-2 border-t border-border bg-surface-subtle px-4 py-2 text-xs sm:px-6">
           <span className="mr-auto font-medium">Unsaved draft</span>
           <Button
             variant="ghost"
@@ -1406,16 +1674,7 @@ function NodeEditor({
             <X className="mr-1 h-3.5 w-3.5" />
             Revert
           </Button>
-          <Button
-            size="sm"
-            onClick={save}
-            disabled={
-              !project?.can_edit ||
-              saving ||
-              Boolean(remoteUpdate) ||
-              remoteDeleted
-            }
-          >
+          <Button size="sm" onClick={save} disabled={writesBlocked || !dirty}>
             <Save className="mr-1 h-3.5 w-3.5" />
             {saving ? "Saving…" : "Save"}
           </Button>
@@ -1428,56 +1687,67 @@ function NodeEditor({
 // ---- ProposalsSection ----------------------------------------------------
 
 function ProposalsSection({
-  nodeId,
-  lastEvent,
-  onAccepted,
+  node,
+  revision,
+  writesBlocked,
+  onRefresh,
 }: {
-  nodeId: number;
-  lastEvent: SSEPayload | null;
-  onAccepted: () => void;
+  node: KnowledgeNode;
+  revision: string;
+  writesBlocked: boolean;
+  onRefresh: () => void;
 }) {
   const { project } = useWorkspace();
-  const [proposals, setProposals] = useState<KnowledgeProposal[]>([]);
-  const [loading, setLoading] = useState(true);
+  const nodeId = node.id;
+  const {
+    data: proposals = [],
+    loading,
+    error: readError,
+    refetch: load,
+  } = useAsync(
+    async () =>
+      (await listProposalsForNode(node)).filter((p) => p.status === "PENDING"),
+    [nodeId, node.project_id, node.created_at],
+  );
   const [reviewing, setReviewing] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  async function load() {
-    setLoading(true);
-    setError(null);
-    try {
-      const all = await listProposalsForNode(nodeId);
-      setProposals(all.filter((p) => p.status === "PENDING"));
-    } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Proposal loading failed.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    void load();
-  }, [nodeId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
+  useLiveEvent((event) => {
     if (
-      lastEvent?.action === "SYNC_REQUIRED" ||
-      lastEvent?.entity === "knowledge_proposal"
+      event.action === "SYNC_REQUIRED" ||
+      (event.entity === "knowledge_proposal" && event.parent_id === project?.id)
     ) {
-      void load();
+      load();
     }
-  }, [lastEvent]); // eslint-disable-line react-hooks/exhaustive-deps
+  });
 
   async function handleReview(id: number, action: "accept" | "reject") {
+    const proposal = proposals.find((p) => p.id === id);
+    if (!proposal || !project || writesBlocked) return;
+    if (
+      action === "accept" &&
+      revision > proposal.created_at &&
+      !window.confirm(
+        "This node changed after the proposal was made. Replace the listed fields on the current version?",
+      )
+    )
+      return;
     setReviewing(id);
     setError(null);
     try {
-      await reviewProposal(id, action);
-      if (action === "accept") onAccepted();
-      await load();
+      await reviewProposal(id, action, "HUMAN", {
+        project_id: project.id,
+        node_id: nodeId,
+        expected_created_at: proposal.created_at,
+        expected_updated_at: action === "accept" ? revision : undefined,
+      });
+      if (action === "accept") onRefresh();
+      load();
     } catch (cause) {
+      if (cause instanceof ApiError && [404, 409].includes(cause.status)) {
+        onRefresh();
+        load();
+      }
       setError(
         cause instanceof Error ? cause.message : "Proposal review failed.",
       );
@@ -1503,18 +1773,27 @@ function ProposalsSection({
           <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />
         )}
       </div>
-      {error && (
+      {(error || readError) && (
         <div
           className="mb-2 flex items-center justify-between gap-2"
           role="alert"
         >
-          <p className="text-xs text-destructive">{error}</p>
-          <Button size="sm" variant="outline" onClick={() => void load()}>
+          <p className="text-xs text-destructive">
+            {error || readError?.message}
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setError(null);
+              load();
+            }}
+          >
             Retry
           </Button>
         </div>
       )}
-      {!loading && !error && proposals.length === 0 && (
+      {!loading && !error && !readError && proposals.length === 0 && (
         <p className="text-xs text-muted-foreground">
           No pending proposals. This node has no changes awaiting human review.
         </p>
@@ -1541,7 +1820,7 @@ function ProposalsSection({
                 size="sm"
                 variant="outline"
                 className="h-6 px-2 text-xs text-destructive hover:bg-destructive/20"
-                disabled={!project?.can_edit || reviewing === p.id}
+                disabled={writesBlocked || reviewing === p.id}
                 onClick={() => void handleReview(p.id, "reject")}
               >
                 <X className="mr-1 h-3 w-3" />
@@ -1550,7 +1829,7 @@ function ProposalsSection({
               <Button
                 size="sm"
                 className="h-6 px-2 text-[10px]"
-                disabled={!project?.can_edit || reviewing === p.id}
+                disabled={writesBlocked || reviewing === p.id}
                 onClick={() => void handleReview(p.id, "accept")}
               >
                 <Check className="mr-1 h-3 w-3" />
@@ -1584,13 +1863,6 @@ function ProposalsSection({
 }
 
 // ---- visuals --------------------------------------------------------------
-
-const TYPE_BORDER: Record<KnowledgeNodeType, string> = {
-  RAW: "border-muted-foreground/60",
-  SUMMARY: "border-status-review-border",
-  PRD: "border-primary",
-  TDD: "border-status-done-border",
-};
 
 const TYPE_BADGE: Record<KnowledgeNodeType, string> = {
   RAW: "border-border bg-muted text-muted-foreground",
@@ -1640,24 +1912,6 @@ function KnowledgeStatusBadge({
       {count !== undefined && <span>{count}</span>}
     </Badge>
   );
-}
-
-function useNarrowKnowledgeLayout() {
-  const [narrow, setNarrow] = useState(
-    () =>
-      typeof window !== "undefined" &&
-      window.matchMedia("(max-width: 767px)").matches,
-  );
-
-  useEffect(() => {
-    const query = window.matchMedia("(max-width: 767px)");
-    const update = () => setNarrow(query.matches);
-    update();
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-
-  return narrow;
 }
 
 interface KnowledgeDraft {

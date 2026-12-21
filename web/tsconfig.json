@@ -23,6 +23,6 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src"],
+  "include": ["src", "tests/live-events.spec.ts"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

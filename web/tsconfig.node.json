@@ -14,5 +14,6 @@
     "outDir": "./.tsbuild/node",
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "playwright.config.ts", "tests/**/*.ts"]
+  "include": ["vite.config.ts", "playwright.config.ts", "tests/**/*.ts"],
+  "exclude": ["tests/live-events.spec.ts"]
 }

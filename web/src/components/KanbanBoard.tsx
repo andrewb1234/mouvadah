@@ -15,7 +15,6 @@ import {
 } from "@/components/ui/select";
 import { createTicket, deleteTicket } from "@/lib/api";
 import type {
-  SSEPayload,
   SubprojectDetail,
   Ticket,
   TicketAssignee,
@@ -31,7 +30,6 @@ interface Props {
   subproject: SubprojectDetail;
   onTicketClick: (ticketId: number) => void;
   onSubprojectRefetch: () => void;
-  lastEvent: SSEPayload | null;
 }
 
 export function KanbanBoard({

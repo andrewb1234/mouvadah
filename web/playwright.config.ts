@@ -71,6 +71,9 @@ export default defineConfig({
         // harness from exercising the production auth limiter; the backend
         // suite covers limiter behavior directly.
         AUTH_RATE_LIMIT: "100",
+        // One fixture key seeds every project, ticket, and knowledge tree in
+        // this suite. The API tests verify the real write limiter separately.
+        ACTION_RATE_LIMIT: "400",
       },
     },
     {

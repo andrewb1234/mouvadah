@@ -28,6 +28,7 @@ from api.models.entities import (
     WorkspaceMembership,
 )
 from api.models.enums import WorkspaceRole
+from api.schemas import ProjectRead
 from api.security import get_api_key_authorization
 
 _WRITE_ROLES = {
@@ -198,11 +199,20 @@ def project_access(
         )
         .execution_options(populate_existing=True)
     ).first()
+    return _project_access(
+        inherited.role if inherited else None,
+        direct.role if direct else None,
+    )
+
+
+def _project_access(
+    inherited: WorkspaceRole | str | None, direct: str | None
+) -> ProjectAccess | None:
     if inherited is None and direct is None:
         return None
-    role = _coerce_role(inherited.role) if inherited else None
+    role = _coerce_role(inherited) if inherited is not None else None
     admin = role in _ADMIN_ROLES
-    edit = role in _WRITE_ROLES or (direct is not None and direct.role == "EDITOR")
+    edit = role in _WRITE_ROLES or direct == "EDITOR"
     return ProjectAccess(
         can_edit=edit,
         can_manage_access=admin,
@@ -213,31 +223,33 @@ def project_access(
     )
 
 
-def accessible_projects_query(user: User):
-    inherited = (
-        select(WorkspaceMembership.id)
-        .where(
-            WorkspaceMembership.workspace_id == Project.workspace_id,
-            WorkspaceMembership.user_id == user.id,
-        )
-        .exists()
-    )
-    direct = (
-        select(ProjectMembership.id)
-        .where(
-            ProjectMembership.project_id == Project.id,
-            ProjectMembership.user_id == user.id,
-        )
-        .exists()
+def accessible_projects_query(user: User, *, include_roles: bool = False):
+    # Memberships are unique per (workspace/user) and (project/user), so
+    # inheriting access and also having a direct grant still yields one row.
+    columns = (
+        select(Project, Workspace.name, WorkspaceMembership.role, ProjectMembership.role)
+        if include_roles
+        else select(Project)
     )
     query = (
-        select(Project)
+        columns.select_from(Project)
         .join(Workspace)
+        .outerjoin(
+            WorkspaceMembership,
+            (WorkspaceMembership.workspace_id == Project.workspace_id)
+            & (WorkspaceMembership.user_id == user.id),
+        )
+        .outerjoin(
+            ProjectMembership,
+            (ProjectMembership.project_id == Project.id)
+            & (ProjectMembership.user_id == user.id),
+        )
         .where(
             Workspace.deletion_requested_at.is_(None),
-            inherited | direct,
+            WorkspaceMembership.id.is_not(None) | ProjectMembership.id.is_not(None),
         )
-        .order_by(Project.created_at)
+        .execution_options(populate_existing=True)
+        .order_by(Project.created_at, Project.id)
     )
     key = get_api_key_authorization()
     if key is not None:
@@ -247,17 +259,42 @@ def accessible_projects_query(user: User):
     return query
 
 
-def project_read(session: Session, user: User, project: Project):
-    from api.schemas import ProjectRead
+def read_accessible_projects(
+    session: Session, user: User, *, project_id: int | None = None
+) -> list[ProjectRead]:
+    query = accessible_projects_query(user, include_roles=True)
+    if project_id is not None:
+        query = query.where(Project.id == project_id)
+    return [
+        _project_read(project, name, _project_access(inherited, direct))
+        for project, name, inherited, direct in session.exec(query)
+    ]
 
+
+def require_project_read(session: Session, user: User, project_id: int) -> ProjectRead:
+    rows = read_accessible_projects(session, user, project_id=project_id)
+    if not rows:
+        raise _not_found("Project")
+    return rows[0]
+
+
+def project_read(session: Session, user: User, project: Project) -> ProjectRead:
     access = project_access(session, user, project)
+    workspace = session.get(Workspace, project.workspace_id)
+    if workspace is None:
+        raise _not_found("Project")
+    return _project_read(project, workspace.name, access)
+
+
+def _project_read(
+    project: Project, workspace_name: str, access: ProjectAccess | None
+) -> ProjectRead:
     if access is None:
         raise _not_found("Project")
-    workspace = session.get(Workspace, project.workspace_id)
     return ProjectRead(
         **project.model_dump(),
         **access.__dict__,
-        workspace_name=workspace.name,
+        workspace_name=workspace_name,
     )
 
 

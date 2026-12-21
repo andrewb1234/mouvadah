@@ -1,10 +1,18 @@
-import { ProjectInvitationPage } from "@/components/ProjectInvitationPage";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
-import { LandingPage } from "@/components/marketing/LandingPage";
 import { MouvadahLockup } from "@/components/brand/mouvadah-brand";
 import { AuthProvider, useAuth } from "@/context/AuthContext";
 import { WorkspaceProvider } from "@/context/WorkspaceContext";
 
+const ProjectInvitationPage = lazy(() =>
+  import("@/components/ProjectInvitationPage").then((module) => ({
+    default: module.ProjectInvitationPage,
+  })),
+);
+const LandingPage = lazy(() =>
+  import("@/components/marketing/LandingPage").then((module) => ({
+    default: module.LandingPage,
+  })),
+);
 const AppLayout = lazy(() =>
   import("@/components/AppLayout").then((module) => ({
     default: module.AppLayout,
@@ -91,7 +99,9 @@ function AppInner() {
   );
   const [path, setPath] = useState<AppPath>(readAppPath);
   const [view, setView] = useState<"workspace" | "profile">(
-    invitationToken || window.location.hash === "#profile" ? "profile" : "workspace",
+    invitationToken || window.location.hash === "#profile"
+      ? "profile"
+      : "workspace",
   );
 
   const navigate = useCallback((nextPath: AppPath, replace = false) => {
@@ -151,40 +161,38 @@ function AppInner() {
         data-testid="authenticated-app-shell"
         className="h-dvh w-full overflow-hidden overscroll-none bg-background"
       >
-        <Suspense fallback={<RouteLoading />}>
-          {projectInvitation ? (
-            <ProjectInvitationPage
-              token={projectInvitation}
-              onDone={() => {
-                sessionStorage.removeItem(PROJECT_INVITATION_KEY);
-                setProjectInvitation(null);
-              }}
-            />
-          ) : view === "profile" ? (
-            <ProfilePage
-              onBack={() => setView("workspace")}
-              pendingInvitationToken={invitationToken}
-              onInvitationHandled={() => {
-                window.sessionStorage.removeItem(INVITATION_STORAGE_KEY);
-                setInvitationToken(null);
-              }}
-              onInvitationTerminalFailure={() => {
-                window.sessionStorage.removeItem(INVITATION_STORAGE_KEY);
-              }}
-              onInvitationSwitchAccount={async () => {
-                if (invitationToken) {
-                  window.sessionStorage.setItem(
-                    INVITATION_STORAGE_KEY,
-                    invitationToken,
-                  );
-                }
-                await logout();
-              }}
-            />
-          ) : (
-            <AppLayout onNavigateProfile={() => setView("profile")} />
-          )}
-        </Suspense>
+        {projectInvitation ? (
+          <ProjectInvitationPage
+            token={projectInvitation}
+            onDone={() => {
+              sessionStorage.removeItem(PROJECT_INVITATION_KEY);
+              setProjectInvitation(null);
+            }}
+          />
+        ) : view === "profile" ? (
+          <ProfilePage
+            onBack={() => setView("workspace")}
+            pendingInvitationToken={invitationToken}
+            onInvitationHandled={() => {
+              window.sessionStorage.removeItem(INVITATION_STORAGE_KEY);
+              setInvitationToken(null);
+            }}
+            onInvitationTerminalFailure={() => {
+              window.sessionStorage.removeItem(INVITATION_STORAGE_KEY);
+            }}
+            onInvitationSwitchAccount={async () => {
+              if (invitationToken) {
+                window.sessionStorage.setItem(
+                  INVITATION_STORAGE_KEY,
+                  invitationToken,
+                );
+              }
+              await logout();
+            }}
+          />
+        ) : (
+          <AppLayout onNavigateProfile={() => setView("profile")} />
+        )}
       </div>
     </WorkspaceProvider>
   );
@@ -193,7 +201,9 @@ function AppInner() {
 export default function App() {
   return (
     <AuthProvider>
-      <AppInner />
+      <Suspense fallback={<RouteLoading />}>
+        <AppInner />
+      </Suspense>
     </AuthProvider>
   );
 }
