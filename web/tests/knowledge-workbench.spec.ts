@@ -947,6 +947,9 @@ test("a created node survives a stale outline containing a previous owner of its
   await page.getByRole("button", { name: "Root node" }).click();
   const form = page.getByRole("form", { name: "Create root knowledge node" });
   const title = "New node with recycled ID";
+  const mapTitle = page
+    .getByRole("list", { name: "Knowledge hierarchy", exact: true })
+    .getByText(title, { exact: true });
   await form.getByLabel("Node title").fill(title);
   const created = page.waitForResponse(
     (res) => new URL(res.url()).pathname === path && res.request().method() === "POST",
@@ -955,11 +958,12 @@ test("a created node survives a stale outline containing a previous owner of its
   try {
     expect((await (await created).json()).id).toBe(archived.id);
     await expect(page.getByLabel("Node title")).toHaveValue(title);
+    await expect(mapTitle).toHaveCount(0);
     await content.fill("Typed before the outline caught up");
   } finally {
     resume();
   }
-  await expect(page.getByText(title, { exact: true })).toBeVisible();
+  await expect(mapTitle).toBeVisible();
   await expect(page.getByText("This node was deleted remotely")).toHaveCount(0);
   await expect(saves.last()).toBeEnabled();
   await saves.last().click();
