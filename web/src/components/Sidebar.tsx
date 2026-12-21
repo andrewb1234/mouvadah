@@ -42,6 +42,7 @@ export function Sidebar({ onNavigateProfile, onNavigate }: SidebarProps) {
     activeSubprojectId,
     setActiveProjectId,
     setActiveSubprojectId,
+    confirmLeaveKnowledge,
   } = useWorkspace();
   const { user, logout } = useAuth();
 
@@ -278,6 +279,7 @@ export function Sidebar({ onNavigateProfile, onNavigate }: SidebarProps) {
             className="h-11 w-11 shrink-0 rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground md:h-7 md:w-7"
             aria-label="Profile & settings"
             onClick={() => {
+              if (!confirmLeaveKnowledge()) return;
               onNavigate?.();
               onNavigateProfile();
             }}
@@ -288,7 +290,9 @@ export function Sidebar({ onNavigateProfile, onNavigate }: SidebarProps) {
             type="button"
             className="h-11 w-11 shrink-0 rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground md:h-7 md:w-7"
             aria-label="Sign out"
-            onClick={logout}
+            onClick={() => {
+              if (confirmLeaveKnowledge()) void logout();
+            }}
           >
             <LogOut className="mx-auto h-3.5 w-3.5" />
           </button>

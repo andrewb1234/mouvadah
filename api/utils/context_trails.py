@@ -52,6 +52,7 @@ def _preview(text: str, limit: int = 220) -> str:
 def _segment(node: KnowledgeNode) -> ContextTrailSegment:
     return ContextTrailSegment(
         id=node.id or 0,
+        created_at=node.created_at,
         title=node.title,
         node_type=node.node_type,
     )
@@ -60,6 +61,7 @@ def _segment(node: KnowledgeNode) -> ContextTrailSegment:
 def _child_hint(node: KnowledgeNode) -> ContextTrailChildHint:
     return ContextTrailChildHint(
         id=node.id or 0,
+        created_at=node.created_at,
         title=node.title,
         node_type=node.node_type,
         content_preview=_preview(node.content, 140),
@@ -159,6 +161,8 @@ def build_context_trail(
         items.append(
             ContextTrailItem(
                 id=node.id or 0,
+                created_at=node.created_at,
+                updated_at=node.updated_at,
                 title=node.title,
                 node_type=node.node_type,
                 parent_id=node.parent_id,

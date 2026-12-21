@@ -411,6 +411,7 @@ class HeartbeatPayload(BaseModel):
 
 
 class KnowledgeNodeCreate(BaseModel):
+    expected_parent_created_at: Optional[datetime] = None
     expected_parent_updated_at: Optional[datetime] = None
     title: str = Field(min_length=1, max_length=200)
     node_type: KnowledgeNodeType = KnowledgeNodeType.RAW
@@ -469,6 +470,7 @@ class ContextTrailSegment(BaseModel):
     """Compact node identity used inside a breadcrumb path or load order."""
 
     id: int
+    created_at: datetime
     title: str
     node_type: KnowledgeNodeType
 
@@ -484,6 +486,8 @@ class ContextTrailItem(BaseModel):
     """One matched branch in a contextual knowledge search."""
 
     id: int
+    created_at: datetime
+    updated_at: datetime
     title: str
     node_type: KnowledgeNodeType
     parent_id: Optional[int] = None

@@ -11,6 +11,7 @@ import {
   useState,
   useRef,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 export type WorkspaceView = "control" | "subproject" | "knowledge" | "people";
@@ -32,6 +33,8 @@ interface WorkspaceState {
   openTicket: (id: number | null) => void;
   view: WorkspaceView;
   setView: (view: WorkspaceView) => void;
+  knowledgeDraft: RefObject<boolean>;
+  confirmLeaveKnowledge: () => boolean;
 }
 
 const WorkspaceContext = createContext<WorkspaceState | null>(null);
@@ -51,9 +54,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   >(null);
   const [activeTicketId, setActiveTicketId] = useState<number | null>(null);
   const [view, setViewRaw] = useState<WorkspaceView>("control");
-  const setView = useCallback((next: WorkspaceView) => {
-    startTransition(() => setViewRaw(next));
+  // Only the mounted editor owns this flag. Never block access revocation,
+  // remote deletion, or clearing a subproject that leaves the editor in place.
+  const knowledgeDraft = useRef(false);
+  const position = useRef(historyPosition());
+  const confirmLeaveKnowledge = useCallback(() => {
+    return (
+      !knowledgeDraft.current ||
+      window.confirm("Discard unsaved knowledge changes?")
+    );
   }, []);
+  const setView = useCallback(
+    (next: WorkspaceView) => {
+      if (next !== "knowledge" && !confirmLeaveKnowledge()) return;
+      startTransition(() => setViewRaw(next));
+    },
+    [confirmLeaveKnowledge],
+  );
 
   const [accessRevision, setAccessRevision] = useState(0);
   const current = useAsync(
@@ -98,10 +115,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const setActiveProjectId = useCallback(
     (id: number | null, name: string | null = null) => {
+      if (id != null && !confirmLeaveKnowledge()) return;
       const url = new URL(window.location.href);
       if (id == null) url.searchParams.delete("project");
       else url.searchParams.set("project", String(id));
-      window.history.pushState({}, "", url);
+      const workspacePosition = position.current + 1;
+      window.history.pushState({ workspacePosition }, "", url);
+      position.current = historyPosition();
       setActiveProjectIdRaw(id);
       setActiveProjectName(id == null ? null : name);
       // Switching project invalidates subproject/ticket context.
@@ -110,17 +130,18 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveTicketId(null);
       setViewRaw("control");
     },
-    [],
+    [confirmLeaveKnowledge],
   );
 
   const setActiveSubprojectId = useCallback(
     (id: number | null, name: string | null = null) => {
+      if (id != null && !confirmLeaveKnowledge()) return;
       setActiveSubprojectIdRaw(id);
       setActiveSubprojectName(id == null ? null : name);
       setActiveTicketId(null);
       if (id != null) setViewRaw("subproject");
     },
-    [],
+    [confirmLeaveKnowledge],
   );
 
   const openTicket = useCallback((id: number | null) => {
@@ -130,10 +151,22 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onPop = () => {
-      setActiveProjectIdRaw(
-        Number(new URLSearchParams(window.location.search).get("project")) ||
-          null,
-      );
+      const next = historyPosition();
+      const projectId = Number(new URLSearchParams(window.location.search).get("project")) || null;
+      // Hash-only jumps and a cancelled traversal returning to the editor.
+      if (projectId === liveProjectId.current && knowledgeDraft.current) {
+        position.current = next;
+        return;
+      }
+      // popstate fires after traversal. Undo a cancelled project change
+      // without overwriting the target entry or pruning Forward history.
+      if (!confirmLeaveKnowledge()) {
+        const delta = position.current - next;
+        if (delta) window.history.go(delta);
+        return;
+      }
+      position.current = next;
+      setActiveProjectIdRaw(projectId);
       setActiveSubprojectIdRaw(null);
       setActiveTicketId(null);
       setViewRaw("control");
@@ -141,7 +174,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [refreshAccess]);
+  }, [refreshAccess, confirmLeaveKnowledge]);
 
   const value = useMemo(
     () => ({
@@ -164,6 +197,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       openTicket,
       view,
       setView,
+      knowledgeDraft,
+      confirmLeaveKnowledge,
     }),
     [
       current.data,
@@ -181,6 +216,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setActiveSubprojectId,
       openTicket,
       view,
+      setView,
+      confirmLeaveKnowledge,
     ],
   );
 
@@ -189,6 +226,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       {children}
     </WorkspaceContext.Provider>
   );
+}
+
+// Prefer actual history indices (including fragment jumps). Older browsers
+// can use the position recorded on project navigation instead.
+function historyPosition(): number {
+  const navigation = (window as Window & {
+    navigation?: { currentEntry?: { index: number } };
+  }).navigation;
+  return navigation?.currentEntry?.index ?? window.history.state?.workspacePosition ?? 0;
 }
 
 export function useWorkspace(): WorkspaceState {

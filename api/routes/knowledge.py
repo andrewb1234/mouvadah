@@ -165,10 +165,10 @@ async def create_knowledge_node(
     user: CurrentUser,
 ) -> KnowledgeNode:
     require_project(session, user, project_id, write=True)
-    if payload.expected_parent_updated_at is None:
+    if payload.expected_parent_updated_at is None and payload.expected_parent_created_at is None:
         _validate_parent(session, project_id, payload.parent_id)
     else:
-        # A correction must attach to the revision the author actually saw.
+        # A child must attach to the revision the author actually saw.
         # Pin it until the child is committed, even on SQLite with reused IDs.
         parent = session.exec(
             select(KnowledgeNode).where(
@@ -177,12 +177,18 @@ async def create_knowledge_node(
             )
         ).first()
         if parent is None or session.execute(
-            _node_write(parent, payload.expected_parent_updated_at).values(
-                updated_at=KnowledgeNode.updated_at
+            _node_write(parent, payload.expected_parent_updated_at or parent.updated_at)
+            .where(
+                KnowledgeNode.created_at
+                == _utc_revision(payload.expected_parent_created_at or parent.created_at)
             )
+            .values(updated_at=KnowledgeNode.updated_at)
         ).rowcount != 1:
             session.rollback()
-            raise HTTPException(status_code=409, detail="Parent changed. Reload before adding a correction.")
+            raise HTTPException(
+                status_code=409,
+                detail="Parent changed. Refresh the map or trail and try again.",
+            )
 
     actor = _infer_actor(request)
     node = KnowledgeNode(

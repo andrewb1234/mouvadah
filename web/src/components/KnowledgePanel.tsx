@@ -69,9 +69,10 @@ interface Props {
 }
 
 type OutlineNode = Omit<KnowledgeNode, "content" | "source_refs">;
+type CreationTarget = OutlineNode | "root" | null;
 
 export function KnowledgePanel({ projectId }: Props) {
-  const { project } = useWorkspace();
+  const { project, knowledgeDraft: editorDirty } = useWorkspace();
   const nodes = useAsync<OutlineNode[]>(
     () => listKnowledgeOutline(projectId),
     [projectId],
@@ -82,9 +83,8 @@ export function KnowledgePanel({ projectId }: Props) {
   } | null>(null);
   const selectedId = selected?.id ?? null;
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
-  const [creatingUnder, setCreatingUnder] = useState<number | null | "root">(
-    null,
-  );
+  // Keep the parent as seen when the form opened, even after a map refresh.
+  const [creatingUnder, setCreatingUnder] = useState<CreationTarget>(null);
   const [trailQuery, setTrailQuery] = useState("");
   const [trail, setTrail] = useState<ContextTrail | null>(null);
   const [trailLoading, setTrailLoading] = useState(false);
@@ -103,10 +103,12 @@ export function KnowledgePanel({ projectId }: Props) {
     return () => observer.disconnect();
   }, []);
   const [showMobileEditor, setShowMobileEditor] = useState(false);
-  const editorDirty = useRef(false);
-  const setEditorDirty = useCallback((dirty: boolean) => {
-    editorDirty.current = dirty;
-  }, []);
+  const setEditorDirty = useCallback(
+    (dirty: boolean) => {
+      editorDirty.current = dirty;
+    },
+    [editorDirty],
+  );
   const selection = useRef<typeof selected>(null);
 
   const mapRef = useRef<HTMLElement | null>(null);
@@ -178,7 +180,7 @@ export function KnowledgePanel({ projectId }: Props) {
       setSelected(selection.current);
       setShowMobileEditor(true);
     },
-    [nodes.data],
+    [nodes.data, editorDirty],
   );
 
   // Results of a request started on an older selection must not steal
@@ -200,7 +202,8 @@ export function KnowledgePanel({ projectId }: Props) {
         for (const segment of result.load_order) next.add(segment.id);
         return next;
       });
-      if (result.items[0]) openResult(result.items[0].id);
+      const first = result.items[0];
+      if (first) openResult(first.id, first.created_at);
     } catch (error) {
       setTrailError(
         error instanceof Error ? error.message : "Context trail failed.",
@@ -212,6 +215,11 @@ export function KnowledgePanel({ projectId }: Props) {
 
   async function saveContextCheckpoint() {
     if (!trail || trail.load_order.length === 0) return;
+    const parent = trail.items[0];
+    if (!parent?.updated_at) {
+      setTrailError("Run the search again to verify the checkpoint parent.");
+      return;
+    }
     setCheckpointSaving(true);
     setTrailError(null);
     setCheckpointMessage(null);
@@ -239,7 +247,9 @@ export function KnowledgePanel({ projectId }: Props) {
         title,
         node_type: "SUMMARY",
         content: lines.join("\n"),
-        parent_id: trail.items[0]?.id ?? null,
+        parent_id: parent.id,
+        expected_parent_created_at: parent.created_at,
+        expected_parent_updated_at: parent.updated_at,
         source_refs: sourceRefs,
       });
       openResult(node.id, node.created_at);
@@ -319,7 +329,7 @@ export function KnowledgePanel({ projectId }: Props) {
             <div className="mb-2">
               <NewNodeForm
                 projectId={projectId}
-                parentId={null}
+                parent={null}
                 onCancel={() => setCreatingUnder(null)}
                 onCreated={(node) => {
                   setCreatingUnder(null);
@@ -338,9 +348,9 @@ export function KnowledgePanel({ projectId }: Props) {
             creatingUnder={creatingUnder}
             onSelect={selectNode}
             onToggle={toggleExpanded}
-            onStartCreate={(id) => {
-              setCreatingUnder(id);
-              setExpanded((prev) => new Set(prev).add(id));
+            onStartCreate={(parent) => {
+              setCreatingUnder(parent);
+              setExpanded((prev) => new Set(prev).add(parent.id));
             }}
             onCancelCreate={() => setCreatingUnder(null)}
             onCreated={(node) => {
@@ -497,7 +507,7 @@ interface ContextTrailPanelProps {
   checkpointMessage: string | null;
   onQueryChange: (query: string) => void;
   onRun: (query?: string) => void;
-  onSelectNode: (id: number) => void;
+  onSelectNode: (id: number, createdAt?: string) => void;
   onSaveCheckpoint: () => void;
 }
 
@@ -601,7 +611,7 @@ function ContextTrailPanel({
                   <button
                     key={segment.id}
                     type="button"
-                    onClick={() => onSelectNode(segment.id)}
+                    onClick={() => onSelectNode(segment.id, segment.created_at)}
                     className="inline-flex max-w-[240px] items-center gap-1 rounded-md border border-border bg-background/60 px-2 py-1 text-[11px] hover:border-primary/50 hover:bg-accent/60"
                     title={segment.title}
                   >
@@ -628,7 +638,7 @@ function ContextTrailPanel({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => onSelectNode(item.id)}
+                  onClick={() => onSelectNode(item.id, item.created_at)}
                   className="rounded-md border border-border/60 bg-background/50 px-2 py-1.5 text-left text-xs hover:border-primary/50 hover:bg-accent/50"
                 >
                   <div className="flex min-w-0 items-center gap-1.5">
@@ -674,17 +684,18 @@ interface TreeBranchProps {
   childrenByParent: Map<number | null, OutlineNode[]>;
   selectedId: number | null;
   expanded: Set<number>;
-  creatingUnder: number | null | "root";
+  creatingUnder: CreationTarget;
   projectId: number;
   onSelect: (id: number) => void;
   onToggle: (id: number) => void;
-  onStartCreate: (parentId: number) => void;
+  onStartCreate: (parent: OutlineNode) => void;
   onCancelCreate: () => void;
   onCreated: (node: KnowledgeNode) => void;
 }
 
 function TreeBranch(props: TreeBranchProps) {
   const { project } = useWorkspace();
+  const parent = props.creatingUnder === "root" ? null : props.creatingUnder;
   const siblings = props.childrenByParent.get(props.parentId) ?? [];
   return (
     <ul
@@ -755,21 +766,23 @@ function TreeBranch(props: TreeBranchProps) {
                 type="button"
                 className="h-7 w-7 shrink-0 rounded text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                 aria-label={`Add child under ${node.title}`}
-                disabled={!project?.can_edit}
-                onClick={() => props.onStartCreate(node.id)}
+                disabled={
+                  !project?.can_edit || (parent?.id === node.id && isExpanded)
+                }
+                onClick={() => props.onStartCreate(node)}
               >
                 <Plus className="mx-auto h-3 w-3" />
               </button>
             </div>
             {isExpanded && (
               <>
-                {props.creatingUnder === node.id && (
+                {parent?.id === node.id && (
                   <div
                     style={{ marginLeft: `${(props.depth + 1) * 10 + 6}px` }}
                   >
                     <NewNodeForm
                       projectId={props.projectId}
-                      parentId={node.id}
+                      parent={parent}
                       onCancel={props.onCancelCreate}
                       onCreated={props.onCreated}
                     />
@@ -793,14 +806,14 @@ function TreeBranch(props: TreeBranchProps) {
 
 interface NewNodeFormProps {
   projectId: number;
-  parentId: number | null;
+  parent: OutlineNode | null;
   onCancel: () => void;
   onCreated: (node: KnowledgeNode) => void;
 }
 
 function NewNodeForm({
   projectId,
-  parentId,
+  parent,
   onCancel,
   onCreated,
 }: NewNodeFormProps) {
@@ -819,7 +832,9 @@ function NewNodeForm({
         title: title.trim(),
         node_type: type,
         content: "",
-        parent_id: parentId,
+        parent_id: parent?.id ?? null,
+        expected_parent_created_at: parent?.created_at,
+        expected_parent_updated_at: parent?.updated_at,
       });
       onCreated(node);
     } catch (cause) {
@@ -835,9 +850,9 @@ function NewNodeForm({
     <form
       onSubmit={submit}
       aria-label={
-        parentId === null
+        parent === null
           ? "Create root knowledge node"
-          : `Create child knowledge node under #${parentId}`
+          : `Create child knowledge node under #${parent.id}`
       }
       className="my-1 space-y-2 rounded-md border border-border bg-popover p-2 text-xs"
     >
@@ -1129,6 +1144,15 @@ function NodeEditor({
     sourceRefsText !== baseline.sourceRefsText;
 
   const hasDraft = dirty || !!correctionText;
+  useEffect(() => {
+    if (!hasDraft) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasDraft]);
   const dirtyRef = useRef(dirty);
   useLayoutEffect(() => {
     dirtyRef.current = dirty;
@@ -1270,6 +1294,7 @@ function NodeEditor({
         title: `Correction request: ${node.title}`,
         node_type: "SUMMARY",
         parent_id: node.id,
+        expected_parent_created_at: node.created_at,
         expected_parent_updated_at: baseline.updatedAt,
         source_refs: [`node:${node.id}`],
         content: [
@@ -1474,12 +1499,14 @@ function NodeEditor({
             placeholder={CONTENT_PLACEHOLDERS[type]}
           />
         </section>
-        <ProposalsSection
-          nodeId={node.id}
-          revision={baseline.updatedAt}
-          writesBlocked={writesBlocked}
-          onRefresh={onSaved}
-        />
+        {!remoteDeleted && (
+          <ProposalsSection
+            node={node}
+            revision={baseline.updatedAt}
+            writesBlocked={writesBlocked}
+            onRefresh={onSaved}
+          />
+        )}
         <section aria-labelledby={`provenance-${node.id}`}>
           <h3
             id={`provenance-${node.id}`}
@@ -1647,17 +1674,18 @@ function NodeEditor({
 // ---- ProposalsSection ----------------------------------------------------
 
 function ProposalsSection({
-  nodeId,
+  node,
   revision,
   writesBlocked,
   onRefresh,
 }: {
-  nodeId: number;
+  node: KnowledgeNode;
   revision: string;
   writesBlocked: boolean;
   onRefresh: () => void;
 }) {
   const { project } = useWorkspace();
+  const nodeId = node.id;
   const {
     data: proposals = [],
     loading,
@@ -1665,10 +1693,8 @@ function ProposalsSection({
     refetch: load,
   } = useAsync(
     async () =>
-      (await listProposalsForNode(nodeId)).filter(
-        (p) => p.status === "PENDING",
-      ),
-    [nodeId],
+      (await listProposalsForNode(node)).filter((p) => p.status === "PENDING"),
+    [nodeId, node.project_id, node.created_at],
   );
   const [reviewing, setReviewing] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);

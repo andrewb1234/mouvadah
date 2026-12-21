@@ -404,6 +404,7 @@ export const createKnowledgeNode = (
     node_type?: KnowledgeNodeType;
     content?: string;
     parent_id?: number | null;
+    expected_parent_created_at?: string;
     expected_parent_updated_at?: string;
     source_refs?: string[];
   },
@@ -461,8 +462,10 @@ export const createProposal = (
     body: JSON.stringify(payload),
   });
 
-export const listProposalsForNode = (nodeId: number) =>
-  request<KnowledgeProposal[]>(`/knowledge/${nodeId}/proposals`);
+export const listProposalsForNode = (node: KnowledgeNode) =>
+  request<KnowledgeProposal[]>(
+    `/knowledge/${node.id}/proposals?project_id=${node.project_id}&expected_created_at=${encodeURIComponent(node.created_at)}`,
+  );
 
 export const listProjectProposals = (projectId: number) =>
   request<KnowledgeProposal[]>(`/projects/${projectId}/knowledge/proposals`);

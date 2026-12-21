@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import update
 from sqlmodel import select
@@ -107,13 +109,30 @@ def list_node_proposals(
     node_id: int,
     session: SessionDep,
     user: CurrentUser,
+    project_id: int | None = None,
+    expected_created_at: datetime | None = None,
 ) -> list[KnowledgeProposal]:
     """List proposals for a specific node."""
-    require_knowledge_node(session, user, node_id)
+    node = require_knowledge_node(session, user, node_id)
+    if (
+        (project_id is not None and project_id != node.project_id)
+        or (
+            expected_created_at is not None
+            and _utc_revision(expected_created_at) != node.created_at
+        )
+    ):
+        raise HTTPException(status_code=404, detail="Knowledge node not found.")
+    # A replacement can also arrive between authorization and this read.
+    # Bind the proposals to the exact node that passed the access check.
     return list(
         session.exec(
             select(KnowledgeProposal)
-            .where(KnowledgeProposal.node_id == node_id)
+            .join(KnowledgeNode, KnowledgeProposal.node_id == KnowledgeNode.id)
+            .where(
+                KnowledgeProposal.node_id == node_id,
+                KnowledgeNode.project_id == node.project_id,
+                KnowledgeNode.created_at == node.created_at,
+            )
             .order_by(KnowledgeProposal.created_at)
         ).all()
     )

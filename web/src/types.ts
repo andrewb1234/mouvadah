@@ -234,6 +234,7 @@ export interface AgentSession {
 
 export interface ContextTrailSegment {
   id: number;
+  created_at: string;
   title: string;
   node_type: KnowledgeNodeType;
 }
@@ -245,6 +246,8 @@ export interface ContextTrailChildHint extends ContextTrailSegment {
 
 export interface ContextTrailItem {
   id: number;
+  created_at: string;
+  updated_at: string;
   title: string;
   node_type: KnowledgeNodeType;
   parent_id: number | null;
