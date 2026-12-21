@@ -400,6 +400,19 @@ test("long titles fit the map at 1024px and a short mobile editor scrolls", asyn
   ).toHaveCount(0);
   await label.click();
   const editor = page.getByRole("region", { name: "Node editor" });
+  const detailTitle = editor.getByLabel("Node title");
+  await expect(detailTitle).toHaveValue(title);
+  const fits = () => detailTitle.evaluate((field) =>
+    field.scrollWidth <= field.clientWidth &&
+    field.scrollHeight <= field.clientHeight &&
+    field.clientHeight > 44,
+  );
+  await expect.poll(fits).toBe(true);
+  await detailTitle.fill(title + "\nextra words");
+  await detailTitle.press("Enter");
+  await expect(detailTitle).toHaveValue(title + " extra words");
+  await expect.poll(fits).toBe(true);
+  await detailTitle.fill(title);
   const content = page.getByLabel("Node content");
   await expect(content).toBeInViewport();
   const before = await content.boundingBox();

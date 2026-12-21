@@ -1327,17 +1327,30 @@ function NodeEditor({
     >
       <header className="flex flex-col gap-3 border-b border-border bg-card/30 px-4 py-3 sm:px-5">
         <div className="min-w-0 flex-1 space-y-2">
-          <div className="grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-2">
+          <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-[minmax(0,1fr)_6rem]">
             <label className="sr-only" htmlFor={`knowledge-title-${node.id}`}>
               Node title
             </label>
-            <Input
-              readOnly={!project?.can_edit}
-              id={`knowledge-title-${node.id}`}
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              className="h-8 flex-1 text-sm font-semibold"
-            />
+            {/* Size from a wrapping copy so resizing never resets the caret or draft. */}
+            <div className="relative min-w-0 text-sm font-semibold leading-5">
+              <div
+                aria-hidden="true"
+                data-title={title}
+                className="invisible min-h-11 whitespace-pre-wrap break-words border px-3 py-1.5 after:content-[attr(data-title)] sm:min-h-8"
+              />
+              <Textarea
+                readOnly={!project?.can_edit}
+                id={`knowledge-title-${node.id}`}
+                value={title}
+                rows={1}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing)
+                    event.preventDefault();
+                }}
+                onChange={(e) => setTitle(e.target.value.replace(/[\r\n]+/g, " "))}
+                className="absolute inset-0 h-full min-h-0 resize-none break-words py-1.5 font-semibold leading-5"
+              />
+            </div>
             <Select
               disabled={!project?.can_edit}
               value={type}
